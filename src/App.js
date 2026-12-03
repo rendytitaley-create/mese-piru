@@ -10,7 +10,7 @@ import {
   ShieldCheck, Loader2, Plus, X, BarChart3, FileText, 
   LogOut, Trash2, Edit3, TrendingUp, Clock, Zap, UserPlus, Users, Download, ClipboardCheck, CheckCircle2,
   LayoutDashboard, User, Camera, KeyRound, AlertCircle, Eye, EyeOff, ImageIcon, Link, Copy, ExternalLink, Search, FileSpreadsheet, Award, Trophy, Star, Heart, Megaphone, Play,
-  Calendar as CalendarIcon, ChevronLeft, ChevronRight, CheckSquare, Send, RotateCcw, History, CalendarClock
+  Calendar as CalendarIcon, ChevronLeft, ChevronRight, CheckSquare, Send, RotateCcw, History, CalendarClock, Upload
 } from 'lucide-react';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
@@ -290,6 +290,11 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
   const [lemburView, setLemburView] = useState('persetujuan'); // 'persetujuan' | 'presensi'
   const [lemburCetakFormat, setLemburCetakFormat] = useState('excel'); // 'excel' | 'pdf'
   const [migrasiLemburSelesai, setMigrasiLemburSelesai] = useState(false);
+  // === BARU: UNGGAH PDF PRESENSI & TANGGAL MERAH ===
+  const [lemburPengaturan, setLemburPengaturan] = useState({}); // { tanggal_merah: { daftar: {YYYY-MM-DD: ket} }, nip_map: { map: {nip: username} } }
+  const [presensiUploadHasil, setPresensiUploadHasil] = useState([]); // hasil baca PDF sebelum disimpan
+  const [presensiUploadProses, setPresensiUploadProses] = useState(false);
+  const [tanggalMerahBaru, setTanggalMerahBaru] = useState({ date: '', ket: '' });
 
   // SINKRONISASI OTOMATIS: KALENDER MENGIKUTI HEADER
   useEffect(() => {
@@ -407,6 +412,17 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
     return () => unsubPresensiLembur();
   }, [user]);
 
+  // === BARU: LISTENER PENGATURAN LEMBUR (daftar tanggal merah & pemetaan NIP -> pegawai) ===
+  useEffect(() => {
+    if (!user) return;
+    const unsubPengaturanLembur = onSnapshot(collection(db, "lembur_pengaturan"), (snap) => {
+      const data = {};
+      snap.docs.forEach(d => { data[d.id] = d.data(); });
+      setLemburPengaturan(data);
+    });
+    return () => unsubPengaturanLembur();
+  }, [user]);
+
   // === BARU: DATA LAMA LEMBUR MULAI OKTOBER 2026 WAJIB PERSETUJUAN ===
   // Agenda lembur bertanggal >= 1 Oktober 2026 yang dibuat sebelum fitur persetujuan ada (tanpa lemburStatus)
   // dimasukkan sekali ke antrean "menunggu" agar tetap melalui persetujuan Pimpinan.
@@ -465,13 +481,13 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
   // Bukan hari kerja: Sabtu, Minggu, dan libur nasional bertanggal tetap di bawah ini.
   // Libur yang tanggalnya berubah tiap tahun (Lebaran, Natal bersama, dll.) diatasi Admin lewat tombol "Buka".
   const LIBUR_NASIONAL_TETAP = ['01-01', '05-01', '06-01', '08-17', '12-25'];
+  // BARU: tanggal merah tambahan yang didaftarkan Admin (Lebaran, cuti bersama, dll.)
+  const daftarTanggalMerah = ((lemburPengaturan.tanggal_merah || {}).daftar) || {};
+  const isTanggalMerah = (tgl) => LIBUR_NASIONAL_TETAP.includes(tgl.slice(5)) || !!daftarTanggalMerah[tgl];
   const getBatasEntriLembur = (ym) => {
     const [y, m] = ym.split('-').map(Number);
     const d = new Date(y, m, 1); // tanggal 1 bulan berikutnya (m sudah 1-based)
-    const isLibur = (dt) => {
-      const md = `${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
-      return dt.getDay() === 0 || dt.getDay() === 6 || LIBUR_NASIONAL_TETAP.includes(md);
-    };
+    const isLibur = (dt) => dt.getDay() === 0 || dt.getDay() === 6 || isTanggalMerah(formatDateLocal(dt));
     while (isLibur(d)) d.setDate(d.getDate() + 1);
     return formatDateLocal(d);
   };
@@ -721,38 +737,53 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
   const NAMA_HARI = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
   const isHariLiburLembur = (tgl) => {
     const dow = new Date(tgl + 'T00:00:00').getDay();
-    return dow === 0 || dow === 6 || LIBUR_NASIONAL_TETAP.includes(tgl.slice(5));
+    return dow === 0 || dow === 6 || isTanggalMerah(tgl);
+  };
+  // Keterangan hari untuk cetakan: S = Sabtu, M = Minggu, L = tanggal merah
+  const keteranganHariLembur = (tgl) => {
+    const dow = new Date(tgl + 'T00:00:00').getDay();
+    return dow === 6 ? 'S' : dow === 0 ? 'M' : isTanggalMerah(tgl) ? 'L' : '';
   };
   const presensiKey = (username, tgl) => `${username}_${tgl}`;
-  const jamKeMenit = (hhmm) => {
-    if (!hhmm) return null;
-    const [h, m] = String(hhmm).split(':').map(Number);
-    return isNaN(h) ? null : h * 60 + (m || 0);
+  const jamKeDetik = (v) => {
+    if (!v) return null;
+    const p = String(v).split(':').map(Number);
+    if (isNaN(p[0])) return null;
+    return p[0] * 3600 + (p[1] || 0) * 60 + (p[2] || 0);
   };
-  // Aturan otomatis: Senin-Kamis = pulang - 16:00; Jumat = pulang - 16:30;
-  // Sabtu/Minggu/libur = pulang - datang (maks. 8 jam). Dibulatkan ke bawah per jam penuh.
-  const hitungJamLemburOtomatis = (tgl, jamDatang, jamPulang) => {
-    let pulang = jamKeMenit(jamPulang);
-    if (pulang === null) return null;
-    const datang = jamKeMenit(jamDatang);
-    if (datang !== null && pulang < datang) pulang += 24 * 60; // pulang lewat tengah malam
-    const dow = new Date(tgl + 'T00:00:00').getDay();
-    if (isHariLiburLembur(tgl)) {
-      if (datang === null) return null;
-      return Math.min(8, Math.max(0, Math.floor((pulang - datang) / 60)));
+  // RUMUS JAM LEMBUR — sama persis dengan master Excel "HITUNGAN LEMBUR":
+  // - Tidak absen (jam kosong) = 0
+  // - Sabtu/Minggu/tanggal merah = jam pulang - jam datang, dibulatkan ke bawah, TANPA batas maksimal
+  // - Hari kerja, datang lewat 08:00:00 = 0 (lembur hangus)
+  // - Jumat = jam pulang - 16:30, dibulatkan ke bawah, minimal 2 jam (kurang dari 2 jam = 0)
+  // - Senin-Kamis = jam (pulang) - 16, menit dibuang, minimal 2 jam (kurang dari 2 jam = 0)
+  const hitungLemburMaster = (tgl, jamDatang, jamPulang) => {
+    const d = jamKeDetik(jamDatang), p = jamKeDetik(jamPulang);
+    if (d === null || p === null) return { jam: 0, cek: 'Tidak absen', tone: 'abu' };
+    if (isHariLiburLembur(tgl)) return { jam: Math.max(0, Math.floor((p - d) / 3600)), cek: 'Hari libur (dihitung real)', tone: 'baik' };
+    if (d > 8 * 3600) return { jam: 0, cek: 'Datang lewat 08.00 (lembur hangus)', tone: 'buruk' };
+    if (new Date(tgl + 'T00:00:00').getDay() === 5) {
+      const x = (p - (16 * 3600 + 30 * 60)) / 3600;
+      return x >= 2 ? { jam: Math.floor(x), cek: 'Valid', tone: 'baik' } : { jam: 0, cek: 'Pulang sebelum 18.30 (kurang dari 2 jam)', tone: 'buruk' };
     }
-    const batasPulang = dow === 5 ? 16 * 60 + 30 : 16 * 60;
-    return Math.max(0, Math.floor((pulang - batasPulang) / 60));
+    const h = Math.floor(p / 3600) - 16;
+    return h >= 2 ? { jam: h, cek: 'Valid', tone: 'baik' } : { jam: 0, cek: 'Pulang sebelum 18.00 (kurang dari 2 jam)', tone: 'buruk' };
   };
-  // Data presensi final untuk satu pegawai-tanggal (manual Admin menimpa hitungan otomatis)
+  // Data presensi final untuk satu pegawai-tanggal (koreksi manual Admin menimpa hitungan otomatis)
   const getPresensiLembur = (username, tgl) => {
     const rec = lemburPresensi[presensiKey(username, tgl)] || {};
-    const otomatis = hitungJamLemburOtomatis(tgl, rec.jamDatang, rec.jamPulang);
+    const ada = !!(rec.sumber || rec.jamDatang || rec.jamPulang);
+    const hasil = ada ? hitungLemburMaster(tgl, rec.jamDatang, rec.jamPulang) : null;
+    const otomatis = hasil ? hasil.jam : null;
     const manual = rec.jamLemburManual !== undefined && rec.jamLemburManual !== null && rec.jamLemburManual !== '' ? Number(rec.jamLemburManual) : null;
+    const ts = rec.uploadedAt || rec.diubahAt;
     return {
-      jamDatang: rec.jamDatang || '', jamPulang: rec.jamPulang || '',
+      ada, jamDatang: rec.jamDatang || '', jamPulang: rec.jamPulang || '',
       statusWFH: rec.statusWFH !== undefined ? rec.statusWFH : 'WFOL',
-      otomatis, manual, jamLembur: manual !== null ? manual : otomatis
+      statusAbsensi: rec.statusAbsensi || '',
+      cek: hasil ? hasil.cek : 'Jam presensi belum diunggah', tone: hasil ? hasil.tone : 'abu',
+      otomatis, manual, jamLembur: manual !== null ? manual : otomatis,
+      waktuData: ts && typeof ts.toDate === 'function' ? ts.toDate() : null
     };
   };
   const simpanPresensiLembur = async (username, tgl, perubahan) => {
@@ -767,12 +798,151 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
       alert("Gagal menyimpan jam presensi lembur.");
     }
   };
+  // === BARU: UNGGAH PDF PRESENSI (Admin) ===
+  // PDF dibaca langsung di browser memakai pdf.js (dimuat dari CDN saat pertama dipakai).
+  const muatPdfJs = () => new Promise((resolve, reject) => {
+    if (window.pdfjsLib) { resolve(window.pdfjsLib); return; }
+    const sc = document.createElement('script');
+    sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+    sc.onload = () => {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      resolve(window.pdfjsLib);
+    };
+    sc.onerror = () => reject(new Error('Gagal memuat pembaca PDF. Periksa koneksi internet.'));
+    document.head.appendChild(sc);
+  });
+  const bacaTeksPresensiPDF = async (pdfjsLib, arrayBuffer) => {
+    const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+    const lines = [];
+    for (let n = 1; n <= pdf.numPages; n++) {
+      const page = await pdf.getPage(n);
+      const tc = await page.getTextContent();
+      const rows = {};
+      tc.items.forEach(it => {
+        const s = (it.str || '').trim();
+        if (!s) return;
+        const y = Math.round(it.transform[5]);
+        const key = Object.keys(rows).find(k => Math.abs(Number(k) - y) <= 3);
+        const kk = key !== undefined ? key : y;
+        (rows[kk] = rows[kk] || []).push({ x: it.transform[4], s });
+      });
+      Object.keys(rows).map(Number).sort((a, b) => b - a).forEach(y => {
+        lines.push(rows[y].sort((a, b) => a.x - b.x).map(o => o.s).join(' ').replace(/\s+/g, ' ').trim());
+      });
+    }
+    return lines;
+  };
+  // Format baris PDF: "2026-11-03 [S|M|L] 07:23:30 22:26:17 WFOL -" ; judul: "[NIP] Nama"
+  const parsePresensiLines = (lines) => {
+    let nip = '', nama = '';
+    const rows = [];
+    lines.forEach(line => {
+      const h = line.match(/\[\s*(\d+)\s*\]\s*(.+)$/);
+      if (h && !nama) { nip = h[1]; nama = h[2].trim(); return; }
+      const m = line.match(/^(\d{4}-\d{2}-\d{2})\s+(?:([SML])\s+)?(\S+)\s+(\S+)\s+(\S+)\s+(.+)$/);
+      if (!m) return;
+      const jam = (v) => /^\d{1,2}:\d{2}(:\d{2})?$/.test(v) ? (v.length === 4 || v.length === 7 ? '0' + v : v) : '';
+      rows.push({ date: m[1], ket: m[2] || '', jamDatang: jam(m[3]), jamPulang: jam(m[4]), statusWFH: m[5] === '-' ? '' : m[5], statusAbsensi: m[6].trim() === '-' ? '' : m[6].trim() });
+    });
+    return { nip, nama, rows };
+  };
+  const normalNama = (s) => String(s || '').split(',')[0].toLowerCase().replace(/[^a-z\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const cocokkanPegawaiPresensi = (nip, nama) => {
+    const peta = ((lemburPengaturan.nip_map || {}).map) || {};
+    if (nip && peta[nip] && users.some(u => u.username === peta[nip])) return peta[nip];
+    const n = normalNama(nama);
+    const persis = users.filter(u => u.role !== 'admin' && normalNama(u.name) === n);
+    if (persis.length === 1) return persis[0].username;
+    const dua = n.split(' ').slice(0, 2).join(' ');
+    const mirip = users.filter(u => u.role !== 'admin' && normalNama(u.name).startsWith(dua));
+    return mirip.length === 1 ? mirip[0].username : '';
+  };
+  const handleUploadPresensiPDF = async (fileList) => {
+    const files = Array.from(fileList || []).filter(f => /\.pdf$/i.test(f.name));
+    if (files.length === 0) return;
+    setPresensiUploadProses(true);
+    try {
+      const pdfjsLib = await muatPdfJs();
+      const hasil = [];
+      for (const f of files) {
+        try {
+          const lines = await bacaTeksPresensiPDF(pdfjsLib, await f.arrayBuffer());
+          const r = parsePresensiLines(lines);
+          const bulan = [...new Set(r.rows.map(x => x.date.slice(0, 7)))];
+          hasil.push({ fileName: f.name, ...r, bulan, username: cocokkanPegawaiPresensi(r.nip, r.nama), error: r.rows.length === 0 ? 'Format tidak dikenali / tidak ada baris tanggal' : '' });
+        } catch (e) {
+          hasil.push({ fileName: f.name, nip: '', nama: '', rows: [], bulan: [], username: '', error: 'File tidak dapat dibaca' });
+        }
+      }
+      setPresensiUploadHasil(hasil);
+    } catch (err) {
+      alert(err.message || 'Gagal membaca PDF.');
+    } finally {
+      setPresensiUploadProses(false);
+    }
+  };
+  const simpanUploadPresensi = async () => {
+    if (!user || user.role !== 'admin') return;
+    const siap = presensiUploadHasil.filter(h => h.username && h.rows.length > 0);
+    if (siap.length === 0) { alert("Belum ada file yang siap disimpan. Pilih pegawai untuk setiap file."); return; }
+    const belum = presensiUploadHasil.length - siap.length;
+    if (!window.confirm(`Simpan jam presensi dari ${siap.length} file PDF${belum > 0 ? ` (${belum} file dilewati karena belum dipilih pegawainya / gagal dibaca)` : ''}?\n\nJam datang & pulang yang sudah ada untuk tanggal yang sama akan DITIMPA. Koreksi jam lembur manual yang sudah dibuat Admin tetap dipertahankan.`)) return;
+    try {
+      const ops = [];
+      const petaBaru = {};
+      siap.forEach(h => {
+        if (h.nip) petaBaru[h.nip] = h.username;
+        h.rows.forEach(r => ops.push([doc(db, "lembur_presensi", presensiKey(h.username, r.date)), {
+          userId: h.username, date: r.date, jamDatang: r.jamDatang, jamPulang: r.jamPulang, statusWFH: r.statusWFH,
+          statusAbsensi: r.statusAbsensi, ketPDF: r.ket, nip: h.nip || '', sumber: 'upload', namaFile: h.fileName,
+          uploadedBy: user.name, uploadedAt: serverTimestamp()
+        }]));
+      });
+      for (let i = 0; i < ops.length; i += 400) {
+        const batch = writeBatch(db);
+        ops.slice(i, i + 400).forEach(([ref, data]) => batch.set(ref, data, { merge: true }));
+        await safeBatchCommit(batch);
+      }
+      if (Object.keys(petaBaru).length > 0) {
+        await safeSetDoc(doc(db, "lembur_pengaturan", "nip_map"), { map: petaBaru }, { merge: true });
+      }
+      setPresensiUploadHasil([]);
+      alert(`Berhasil menyimpan ${ops.length} baris presensi dari ${siap.length} pegawai.`);
+    } catch (err) {
+      if (err && err.message === 'demo-mode') return;
+      console.error(err);
+      alert("Gagal menyimpan jam presensi lembur.");
+    }
+  };
+  // === BARU: DAFTAR TANGGAL MERAH (Admin) ===
+  const simpanTanggalMerah = async (tgl, ket, hapus = false) => {
+    if (!user || user.role !== 'admin' || !tgl) return;
+    const daftar = { ...daftarTanggalMerah };
+    if (hapus) {
+      if (!window.confirm(`Hapus ${tgl} dari daftar tanggal merah?`)) return;
+      delete daftar[tgl];
+    } else {
+      daftar[tgl] = (ket || '').trim() || 'Tanggal merah';
+    }
+    try {
+      await safeSetDoc(doc(db, "lembur_pengaturan", "tanggal_merah"), { daftar, diubahOleh: user.name, diubahAt: serverTimestamp() });
+      setTanggalMerahBaru({ date: '', ket: '' });
+    } catch (err) {
+      if (err && err.message === 'demo-mode') return;
+      console.error(err);
+      alert("Gagal menyimpan daftar tanggal merah.");
+    }
+  };
+
   // Kumpulan data lembur yang sah untuk dicetak/diisi pada bulan ym
-  const getDataLemburBulan = (ym) => {
+  const getDataLemburBulan = (ym, termasukMenunggu = false) => {
     const semua = agendas.filter(a => a.isLembur && (a.date || '').startsWith(ym));
-    const sah = semua.filter(a => a.lemburStatus === 'disetujui' || !a.lemburStatus);
+    const sah = semua.filter(a => a.lemburStatus === 'disetujui' || !a.lemburStatus || (termasukMenunggu && a.lemburStatus === 'menunggu'));
     const perPegawai = {};
+    const statusPerTanggal = {}; // 'username_tgl' -> 'disetujui' | 'menunggu'
     sah.forEach(a => {
+      const k = presensiKey(a.userId, a.date);
+      statusPerTanggal[k] = statusPerTanggal[k] === 'menunggu' || a.lemburStatus === 'menunggu' ? 'menunggu' : 'disetujui';
       perPegawai[a.userId] = perPegawai[a.userId] || {};
       perPegawai[a.userId][a.date] = perPegawai[a.userId][a.date] || [];
       const t = (a.taskName || '').trim();
@@ -782,7 +952,7 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
       const u = users.find(x => x.username === un) || {};
       return { username: un, name: u.name || (sah.find(a => a.userId === un) || {}).userName || un, isPimpinan: u.role === 'pimpinan' };
     }).sort((a, b) => (b.isPimpinan - a.isPimpinan) || a.name.localeCompare(b.name));
-    return { jumlahSah: sah.length, jumlahMenunggu: semua.filter(a => a.lemburStatus === 'menunggu').length, perPegawai, pegawai };
+    return { jumlahSah: sah.length, jumlahMenunggu: semua.filter(a => a.lemburStatus === 'menunggu').length, perPegawai, pegawai, statusPerTanggal };
   };
   const cekSiapCetakLembur = (ym, data, judul) => {
     if (ym < REKAP_PRESENSI_MULAI) { alert(`${judul} berlaku mulai periode Oktober 2026.`); return false; }
@@ -799,7 +969,7 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
     const barisPegawai = (pg) => Object.keys(data.perPegawai[pg.username]).sort().map((tgl, i) => {
       const dow = new Date(tgl + 'T00:00:00').getDay();
       const pr = getPresensiLembur(pg.username, tgl);
-      return { tgl, isLibur: isHariLiburLembur(tgl), cells: [i + 1, tgl, dow === 6 ? 'S' : dow === 0 ? 'M' : '', NAMA_HARI[dow], pr.jamDatang, pr.jamPulang, pr.statusWFH, pr.jamLembur === null ? '' : pr.jamLembur], uraian: data.perPegawai[pg.username][tgl] };
+      return { tgl, isLibur: isHariLiburLembur(tgl), cells: [i + 1, tgl, keteranganHariLembur(tgl), NAMA_HARI[dow], pr.jamDatang, pr.jamPulang, pr.statusWFH, pr.jamLembur === null ? '' : pr.jamLembur], uraian: data.perPegawai[pg.username][tgl] };
     });
     const header = ['No', 'Tanggal', 'Keterangan', 'Hari', 'Jam Datang', 'Jam Pulang', 'Status WFH', 'Jumlah Jam Lembur'];
 
@@ -917,7 +1087,7 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
     const judulBulan = `BULAN ${namaBulanTahun(ym).split(' ')[0].toUpperCase()} TAHUN ${ym.slice(0, 4)}`;
     const barisTanggal = (tgl) => perTanggal[tgl].map((pg, i) => {
       const pr = getPresensiLembur(pg.username, tgl);
-      return [i + 1, pg.name, tgl, pr.jamDatang, pr.jamPulang, pr.jamLembur === null ? '' : `${pr.jamLembur} Jam`, ''];
+      return [i + 1, pg.name, tgl, pr.jamDatang.slice(0, 5), pr.jamPulang.slice(0, 5), pr.jamLembur === null ? '' : `${pr.jamLembur} Jam`, ''];
     });
     const header = ['No', 'Nama', 'Tanggal', 'Jam\nDatang', 'Jam\nPulang', 'Jam\nLembur', 'TTD'];
 
@@ -3701,64 +3871,146 @@ const exportRekapKJKTahunan = async () => {
                 </div>
               )}
 
-              {/* BARU: INPUT JAM PRESENSI LEMBUR (Admin mengisi, Pimpinan melihat) */}
+              {/* BARU: JAM PRESENSI LEMBUR — unggah PDF, koreksi, tanggal merah, cetak (Admin mengisi, Pimpinan melihat) */}
               {canApproveLembur && lemburView === 'presensi' && (() => {
-                const dataBulan = getDataLemburBulan(monthPrefix);
+                const dataBulan = getDataLemburBulan(monthPrefix, true);
                 const isAdmin = user.role === 'admin';
                 let totalBaris = 0, lengkap = 0;
                 dataBulan.pegawai.forEach(pg => Object.keys(dataBulan.perPegawai[pg.username]).forEach(tgl => {
                   totalBaris++;
-                  const pr = getPresensiLembur(pg.username, tgl);
-                  if (pr.jamDatang && pr.jamPulang) lengkap++;
+                  if (getPresensiLembur(pg.username, tgl).ada) lengkap++;
                 }));
+                // Lembur tanpa pengajuan: presensi menunjukkan jam lembur > 0, tapi tidak ada agenda lembur di tanggal itu
+                const adaPengajuan = new Set(agendas.filter(a => a.isLembur && (a.date || '').startsWith(monthPrefix)).map(a => presensiKey(a.userId, a.date)));
+                const tanpaPengajuan = Object.values(lemburPresensi)
+                  .filter(r => r && r.userId && (r.date || '').startsWith(monthPrefix) && !adaPengajuan.has(presensiKey(r.userId, r.date)))
+                  .map(r => ({ r, pr: getPresensiLembur(r.userId, r.date) }))
+                  .filter(x => x.pr.jamLembur > 0)
+                  .sort((x, y) => (x.r.date).localeCompare(y.r.date));
+                const tahunIni = String(selectedYear);
+                const daftarTM = Object.keys(daftarTanggalMerah).filter(t => t.startsWith(tahunIni)).sort();
+                const inputCls = "p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-none focus:border-indigo-400 disabled:bg-transparent disabled:border-transparent";
+                const toneCls = (t) => t === 'baik' ? 'bg-green-50 text-green-700' : t === 'buruk' ? 'bg-red-50 text-red-600' : 'bg-slate-100 text-slate-500';
                 return (
                   <div className="space-y-6">
+                    {/* RINGKASAN & CETAK */}
                     <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5 md:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
                       <div>
                         <p className="text-sm font-semibold text-slate-800">Jam Presensi Lembur {periodeLabel}</p>
                         <p className="text-[10px] text-slate-500 mt-1 leading-relaxed">
                           {monthPrefix < REKAP_PRESENSI_MULAI
                             ? 'Fitur ini berlaku mulai periode Oktober 2026.'
-                            : <>Terisi lengkap: <span className="font-semibold text-slate-700">{lengkap} dari {totalBaris}</span> hari lembur. Jam lembur dihitung otomatis (Sen&ndash;Kam: pulang &minus; 16.00; Jum: pulang &minus; 16.30; Sabtu/Minggu/libur: pulang &minus; datang, maks. 8 jam), dan dapat diubah manual oleh Admin.</>}
+                            : <>Jam presensi tersedia: <span className="font-semibold text-slate-700">{lengkap} dari {totalBaris}</span> hari lembur (menunggu &amp; disetujui). Aturan hitung: Sen&ndash;Kam pulang &minus; 16.00 &amp; Jumat pulang &minus; 16.30 (minimal 2 jam, datang lewat 08.00 hangus); Sabtu/Minggu/tanggal merah pulang &minus; datang tanpa batas. Semua jam dapat dikoreksi Admin.</>}
                         </p>
                       </div>
                       {isAdmin && monthPrefix >= REKAP_PRESENSI_MULAI && <div className="flex flex-wrap gap-2 shrink-0">{cetakLemburButtons}</div>}
                     </div>
+
+                    {/* UNGGAH PDF PRESENSI (Admin) */}
+                    {isAdmin && (
+                      <div className="bg-white rounded-2xl border border-indigo-100 shadow-sm p-5 md:p-6">
+                        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                          <div>
+                            <p className="text-sm font-semibold text-slate-800 flex items-center gap-2"><Upload size={16} className="text-indigo-600"/> Unggah PDF Presensi</p>
+                            <p className="text-[10px] text-slate-500 mt-1 leading-relaxed">Pilih file PDF presensi pegawai (boleh banyak sekaligus). Jam datang &amp; pulang dibaca otomatis, lalu jam lembur langsung dihitung.</p>
+                          </div>
+                          <label className={`shrink-0 cursor-pointer px-4 py-2.5 rounded-lg text-xs font-semibold flex items-center gap-2 ${presensiUploadProses ? 'bg-slate-200 text-slate-400' : 'bg-indigo-600 hover:bg-indigo-700 text-white'}`}>
+                            {presensiUploadProses ? <><Loader2 size={14} className="animate-spin"/> Membaca PDF...</> : <><Upload size={14}/> Pilih File PDF</>}
+                            <input type="file" accept="application/pdf,.pdf" multiple className="hidden" disabled={presensiUploadProses}
+                              onChange={e => { handleUploadPresensiPDF(e.target.files); e.target.value = ''; }}/>
+                          </label>
+                        </div>
+                        {presensiUploadHasil.length > 0 && (
+                          <div className="mt-5 pt-5 border-t border-slate-100">
+                            <div className="overflow-x-auto">
+                              <table className="w-full text-left min-w-[680px]">
+                                <thead>
+                                  <tr className="text-[9px] font-semibold text-slate-400 border-b border-slate-100">
+                                    <th className="px-2 py-2">File</th><th className="px-2 py-2">Nama di PDF</th><th className="px-2 py-2">Pegawai di PIRU</th><th className="px-2 py-2">Periode</th><th className="px-2 py-2">Hari dengan lembur</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {presensiUploadHasil.map((h, idx) => {
+                                    const nLembur = h.rows.filter(r => (h.username ? hitungLemburMaster(r.date, r.jamDatang, r.jamPulang).jam : 0) > 0).length;
+                                    return (
+                                      <tr key={idx} className="border-b border-slate-50 text-[11px]">
+                                        <td className="px-2 py-2 text-slate-500 max-w-[160px] truncate">{h.fileName}</td>
+                                        <td className="px-2 py-2 text-slate-700">{h.error ? <span className="text-red-600 font-semibold">{h.error}</span> : <>{h.nama} <span className="text-slate-400">[{h.nip}]</span></>}</td>
+                                        <td className="px-2 py-2">
+                                          {!h.error && (
+                                            <select value={h.username} onChange={e => setPresensiUploadHasil(presensiUploadHasil.map((x, i) => i === idx ? { ...x, username: e.target.value } : x))}
+                                              className={`p-1.5 border rounded-lg text-[11px] outline-none ${h.username ? 'border-green-200 bg-green-50/50 text-slate-700' : 'border-red-300 bg-red-50 text-red-600'}`}>
+                                              <option value="">-- Pilih pegawai --</option>
+                                              {users.filter(u => u.role !== 'admin').sort((x, y) => (x.name || '').localeCompare(y.name || '')).map(u => <option key={u.username} value={u.username}>{u.name}</option>)}
+                                            </select>
+                                          )}
+                                        </td>
+                                        <td className="px-2 py-2 text-slate-500">{h.bulan.map(namaBulanTahun).join(', ')}</td>
+                                        <td className="px-2 py-2 text-slate-500">{h.username ? `${nLembur} hari` : '-'}</td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                            <div className="flex flex-wrap gap-2 mt-4">
+                              <button onClick={simpanUploadPresensi} className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded-lg text-[11px] font-semibold flex items-center gap-1.5"><CheckCircle2 size={13}/> Simpan ke PIRU ({presensiUploadHasil.filter(h => h.username && h.rows.length).length} file)</button>
+                              <button onClick={() => setPresensiUploadHasil([])} className="bg-white border border-slate-200 text-slate-500 px-4 py-2 rounded-lg text-[11px] font-semibold">Batal</button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* TABEL PER PEGAWAI */}
                     {monthPrefix >= REKAP_PRESENSI_MULAI && (dataBulan.pegawai.length === 0 ? (
                       <div className="bg-white rounded-2xl border border-dashed border-slate-200 p-10 text-center">
-                        <p className="text-[11px] font-semibold text-slate-400">Belum ada lembur yang disetujui pada {periodeLabel}.</p>
+                        <p className="text-[11px] font-semibold text-slate-400">Belum ada pengajuan lembur (menunggu/disetujui) pada {periodeLabel}.</p>
                       </div>
-                    ) : dataBulan.pegawai.map(pg => (
+                    ) : dataBulan.pegawai.map(pg => {
+                      const tglList = Object.keys(dataBulan.perPegawai[pg.username]).sort();
+                      const totalDisetujui = tglList.filter(t => dataBulan.statusPerTanggal[presensiKey(pg.username, t)] === 'disetujui').reduce((n, t) => n + (getPresensiLembur(pg.username, t).jamLembur || 0), 0);
+                      return (
                       <div key={pg.username} className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
-                        <div className="px-5 md:px-6 py-4 bg-slate-50 border-b border-slate-100">
-                          <p className="text-xs font-semibold text-slate-700">{pg.name}</p>
-                          <p className="text-[9px] text-slate-400 mt-0.5">{Object.keys(dataBulan.perPegawai[pg.username]).length} hari lembur disetujui</p>
+                        <div className="px-5 md:px-6 py-4 bg-slate-50 border-b border-slate-100 flex items-center justify-between gap-3">
+                          <div>
+                            <p className="text-xs font-semibold text-slate-700">{pg.name}</p>
+                            <p className="text-[9px] text-slate-400 mt-0.5">{tglList.length} hari pengajuan lembur</p>
+                          </div>
+                          <p className="text-[10px] text-slate-500 text-right">Total disetujui<br/><span className="text-sm font-semibold text-slate-800">{totalDisetujui} jam</span></p>
                         </div>
                         <div className="overflow-x-auto">
-                          <table className="w-full text-left min-w-[640px]">
+                          <table className="w-full text-left min-w-[900px]">
                             <thead>
                               <tr className="text-[9px] font-semibold text-slate-400 border-b border-slate-100">
                                 <th className="px-4 py-3">Tanggal</th>
+                                <th className="px-2 py-3">Pengajuan</th>
                                 <th className="px-2 py-3">Jam Datang</th>
                                 <th className="px-2 py-3">Jam Pulang</th>
-                                <th className="px-2 py-3">Status WFH</th>
+                                <th className="px-2 py-3">WFH</th>
+                                <th className="px-2 py-3">Cek</th>
                                 <th className="px-2 py-3">Jam Lembur</th>
                               </tr>
                             </thead>
                             <tbody>
-                              {Object.keys(dataBulan.perPegawai[pg.username]).sort().map(tgl => {
+                              {tglList.map(tgl => {
                                 const pr = getPresensiLembur(pg.username, tgl);
                                 const libur = isHariLiburLembur(tgl);
-                                const inputCls = "p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-none focus:border-indigo-400 disabled:bg-transparent disabled:border-transparent";
+                                const stp = dataBulan.statusPerTanggal[presensiKey(pg.username, tgl)];
                                 return (
                                   <tr key={tgl} className={`border-b border-slate-50 ${libur ? 'bg-sky-50' : ''}`}>
                                     <td className="px-4 py-2.5">
                                       <p className="text-[11px] font-semibold text-slate-700">{tgl}</p>
-                                      <p className={`text-[9px] ${libur ? 'text-sky-600 font-semibold' : 'text-slate-400'}`}>{NAMA_HARI[new Date(tgl + 'T00:00:00').getDay()]}{libur ? ' · Hari libur' : ''}</p>
+                                      <p className={`text-[9px] ${libur ? 'text-sky-600 font-semibold' : 'text-slate-400'}`}>{NAMA_HARI[new Date(tgl + 'T00:00:00').getDay()]}{libur ? ` · ${daftarTanggalMerah[tgl] || 'Hari libur'}` : ''}</p>
                                     </td>
-                                    <td className="px-2 py-2.5"><input type="time" disabled={!isAdmin} className={inputCls} value={pr.jamDatang} onChange={e => simpanPresensiLembur(pg.username, tgl, { jamDatang: e.target.value })}/></td>
-                                    <td className="px-2 py-2.5"><input type="time" disabled={!isAdmin} className={inputCls} value={pr.jamPulang} onChange={e => simpanPresensiLembur(pg.username, tgl, { jamPulang: e.target.value })}/></td>
-                                    <td className="px-2 py-2.5"><input key={`wfh-${pr.statusWFH}`} type="text" disabled={!isAdmin} className={`${inputCls} w-24`} defaultValue={pr.statusWFH} onBlur={e => { if (e.target.value !== pr.statusWFH) simpanPresensiLembur(pg.username, tgl, { statusWFH: e.target.value.trim().toUpperCase() }); }}/></td>
+                                    <td className="px-2 py-2.5"><span className={`text-[8px] font-semibold px-2 py-0.5 rounded ${stp === 'disetujui' ? 'bg-green-100 text-green-700' : 'bg-amber-100 text-amber-700'}`}>{stp === 'disetujui' ? 'Disetujui' : 'Menunggu'}</span></td>
+                                    <td className="px-2 py-2.5"><input type="time" step="1" disabled={!isAdmin} className={inputCls} value={pr.jamDatang} onChange={e => simpanPresensiLembur(pg.username, tgl, { jamDatang: e.target.value })}/></td>
+                                    <td className="px-2 py-2.5"><input type="time" step="1" disabled={!isAdmin} className={inputCls} value={pr.jamPulang} onChange={e => simpanPresensiLembur(pg.username, tgl, { jamPulang: e.target.value })}/></td>
+                                    <td className="px-2 py-2.5"><input key={`wfh-${pr.statusWFH}`} type="text" disabled={!isAdmin} className={`${inputCls} w-20`} defaultValue={pr.statusWFH} onBlur={e => { if (e.target.value !== pr.statusWFH) simpanPresensiLembur(pg.username, tgl, { statusWFH: e.target.value.trim().toUpperCase() }); }}/></td>
+                                    <td className="px-2 py-2.5 max-w-[180px]">
+                                      <span className={`text-[8px] font-semibold px-2 py-0.5 rounded inline-block leading-snug ${toneCls(pr.tone)}`}>{pr.cek}</span>
+                                      {pr.statusAbsensi && <p className="text-[8px] text-slate-400 mt-1">Absensi: {pr.statusAbsensi}</p>}
+                                    </td>
                                     <td className="px-2 py-2.5">
                                       <div className="flex items-center gap-2">
                                         <input key={`jl-${pr.jamLembur}-${pr.manual}`} type="number" min="0" max="24" disabled={!isAdmin} placeholder="-"
@@ -3772,7 +4024,7 @@ const exportRekapKJKTahunan = async () => {
                                           }}/>
                                         <span className="text-[9px] text-slate-400">jam</span>
                                         {pr.manual !== null ? (
-                                          <span className="text-[8px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded">Manual{pr.otomatis !== null ? ` (otomatis: ${pr.otomatis})` : ''}{isAdmin && <button onClick={() => simpanPresensiLembur(pg.username, tgl, { jamLemburManual: null })} className="ml-1.5 underline">kembalikan</button>}</span>
+                                          <span className="text-[8px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded whitespace-nowrap">Manual{pr.otomatis !== null ? ` (otomatis: ${pr.otomatis})` : ''}{isAdmin && <button onClick={() => simpanPresensiLembur(pg.username, tgl, { jamLemburManual: null })} className="ml-1.5 underline">kembalikan</button>}</span>
                                         ) : pr.otomatis !== null ? <span className="text-[8px] font-semibold text-green-700 bg-green-50 px-2 py-0.5 rounded">Otomatis</span> : null}
                                       </div>
                                     </td>
@@ -3783,7 +4035,48 @@ const exportRekapKJKTahunan = async () => {
                           </table>
                         </div>
                       </div>
-                    )))}
+                      );
+                    }))}
+
+                    {/* LEMBUR TANPA PENGAJUAN */}
+                    {monthPrefix >= REKAP_PRESENSI_MULAI && tanpaPengajuan.length > 0 && (
+                      <div className="bg-white rounded-2xl border border-amber-200 shadow-sm p-5 md:p-6">
+                        <p className="text-sm font-semibold text-amber-800 flex items-center gap-2"><AlertCircle size={16}/> Lembur tanpa pengajuan ({tanpaPengajuan.length})</p>
+                        <p className="text-[10px] text-slate-500 mt-1 mb-4">Menurut PDF presensi ada jam lembur, tetapi pegawai tidak mengajukan lembur di Agenda Kerja pada tanggal tersebut. Tidak ikut dicetak.</p>
+                        <div className="space-y-1.5">
+                          {tanpaPengajuan.map(({ r, pr }) => (
+                            <p key={presensiKey(r.userId, r.date)} className="text-[11px] text-slate-600">
+                              <span className="font-semibold text-slate-700">{(users.find(u => u.username === r.userId) || {}).name || r.userId}</span> &middot; {formatTanggalPanjang(r.date)} &middot; {pr.jamDatang} &ndash; {pr.jamPulang} &middot; <span className="font-semibold">{pr.jamLembur} jam</span>
+                            </p>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* DAFTAR TANGGAL MERAH */}
+                    <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5 md:p-6">
+                      <p className="text-sm font-semibold text-slate-800 flex items-center gap-2"><CalendarIcon size={16} className="text-red-500"/> Daftar Tanggal Merah {tahunIni}</p>
+                      <p className="text-[10px] text-slate-500 mt-1 mb-4 leading-relaxed">Tanggal di daftar ini dihitung sebagai hari libur (jam lembur dihitung real, keterangan "L", warna biru di cetakan, dan dilewati saat menentukan batas entri). Libur tetap 1 Jan, 1 Mei, 1 Jun, 17 Agt, 25 Des sudah otomatis.</p>
+                      {isAdmin && (
+                        <div className="flex flex-wrap gap-2 mb-4">
+                          <input type="date" value={tanggalMerahBaru.date} onChange={e => setTanggalMerahBaru({ ...tanggalMerahBaru, date: e.target.value })} className="p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-none"/>
+                          <input type="text" placeholder="Keterangan (mis. Idul Fitri)" value={tanggalMerahBaru.ket} onChange={e => setTanggalMerahBaru({ ...tanggalMerahBaru, ket: e.target.value })} className="flex-1 min-w-[180px] p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-none"/>
+                          <button disabled={!tanggalMerahBaru.date} onClick={() => simpanTanggalMerah(tanggalMerahBaru.date, tanggalMerahBaru.ket)} className="bg-red-600 disabled:bg-slate-300 hover:bg-red-700 text-white px-4 py-2 rounded-lg text-[11px] font-semibold flex items-center gap-1.5"><Plus size={13}/> Tambah</button>
+                        </div>
+                      )}
+                      {daftarTM.length === 0 ? (
+                        <p className="text-[10px] text-slate-400">Belum ada tanggal merah tambahan untuk tahun {tahunIni}.</p>
+                      ) : (
+                        <div className="flex flex-wrap gap-2">
+                          {daftarTM.map(t => (
+                            <span key={t} className="inline-flex items-center gap-1.5 text-[10px] bg-red-50 text-red-700 border border-red-100 px-2.5 py-1 rounded-full">
+                              <span className="font-semibold">{t}</span> &middot; {daftarTanggalMerah[t]}
+                              {isAdmin && <button onClick={() => simpanTanggalMerah(t, '', true)} className="ml-0.5 text-red-400 hover:text-red-700"><X size={11}/></button>}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 );
               })()}
@@ -3931,6 +4224,23 @@ const exportRekapKJKTahunan = async () => {
                                       <span className="px-2 py-0.5 text-[8px] font-semibold rounded-md bg-indigo-50 text-indigo-500">Pekerjaan bersambung</span>
                                     )}
                                   </div>
+                                  {/* BARU: JAM PRESENSI & TOTAL JAM LEMBUR (dari PDF presensi) */}
+                                  {a.lemburStatus && a.date >= '2026-10-01' && (() => {
+                                    const pr = getPresensiLembur(a.userId, a.date);
+                                    if (!pr.ada) return <p className="text-[10px] mt-2 text-slate-400 flex items-center gap-1.5"><Clock size={11}/> Jam presensi belum diunggah</p>;
+                                    const diperiksa = a.lemburDiperiksaAt && typeof a.lemburDiperiksaAt.toDate === 'function' ? a.lemburDiperiksaAt.toDate() : null;
+                                    const masukSetelah = a.lemburStatus === 'disetujui' && diperiksa && pr.waktuData && pr.waktuData > diperiksa;
+                                    return (
+                                      <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px]">
+                                        <span className="flex items-center gap-1 font-semibold text-slate-700 bg-slate-100 px-2 py-0.5 rounded"><Clock size={11}/> {pr.jamDatang || '-'} &ndash; {pr.jamPulang || '-'}</span>
+                                        {pr.statusWFH && <span className="text-slate-500 bg-slate-50 px-2 py-0.5 rounded">{pr.statusWFH}</span>}
+                                        {pr.statusAbsensi && <span className="text-slate-500 bg-slate-50 px-2 py-0.5 rounded">{pr.statusAbsensi}</span>}
+                                        <span className={`font-semibold px-2 py-0.5 rounded ${pr.jamLembur > 0 ? 'bg-indigo-600 text-white' : 'bg-red-100 text-red-700'}`}>{pr.jamLembur} jam lembur{pr.manual !== null ? ' (dikoreksi Admin)' : ''}</span>
+                                        <span className={`px-2 py-0.5 rounded ${pr.tone === 'baik' ? 'bg-green-50 text-green-700' : pr.tone === 'buruk' ? 'bg-red-50 text-red-600' : 'bg-slate-100 text-slate-500'}`}>{pr.cek}</span>
+                                        {masukSetelah && <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 font-semibold">Jam masuk setelah disetujui</span>}
+                                      </div>
+                                    );
+                                  })()}
                                   {/* BARU: TANGGAL ENTRI & SELISIH HARI (untuk Admin & Pimpinan) */}
                                   {canApproveLembur && a.lemburStatus && (() => {
                                     const inf = getInfoEntriLembur(a);
