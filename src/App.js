@@ -948,11 +948,38 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
       const t = (a.taskName || '').trim();
       if (t && !perPegawai[a.userId][a.date].includes(t)) perPegawai[a.userId][a.date].push(t);
     });
+    // PENGECUALIAN PIMPINAN: pimpinan tidak mengajukan lembur. Semua tanggal yang menurut presensi
+    // ada jam lemburnya (> 0) otomatis masuk, dengan uraian pekerjaan yang diisi Admin (uraianPimpinan).
+    let jumlahPimpinan = 0;
+    const pimpinanSet = new Set(users.filter(u => u.role === 'pimpinan').map(u => u.username));
+    Object.values(lemburPresensi).forEach(r => {
+      if (!r || !pimpinanSet.has(r.userId) || !(r.date || '').startsWith(ym)) return;
+      if (!(getPresensiLembur(r.userId, r.date).jamLembur > 0)) return;
+      const k = presensiKey(r.userId, r.date);
+      perPegawai[r.userId] = perPegawai[r.userId] || {};
+      if (!perPegawai[r.userId][r.date]) { perPegawai[r.userId][r.date] = []; jumlahPimpinan++; }
+      String(r.uraianPimpinan || '').split('\n').map(t => t.trim()).filter(Boolean).forEach(t => {
+        if (!perPegawai[r.userId][r.date].includes(t)) perPegawai[r.userId][r.date].push(t);
+      });
+      if (!statusPerTanggal[k]) statusPerTanggal[k] = 'pimpinan';
+    });
     const pegawai = Object.keys(perPegawai).map(un => {
       const u = users.find(x => x.username === un) || {};
       return { username: un, name: u.name || (sah.find(a => a.userId === un) || {}).userName || un, isPimpinan: u.role === 'pimpinan' };
     }).sort((a, b) => (b.isPimpinan - a.isPimpinan) || a.name.localeCompare(b.name));
-    return { jumlahSah: sah.length, jumlahMenunggu: semua.filter(a => a.lemburStatus === 'menunggu').length, perPegawai, pegawai, statusPerTanggal };
+    return { jumlahSah: sah.length + jumlahPimpinan, jumlahMenunggu: semua.filter(a => a.lemburStatus === 'menunggu').length, perPegawai, pegawai, statusPerTanggal };
+  };
+  // Uraian pekerjaan pimpinan = "Monitoring ..." dari pekerjaan lembur pegawai pada tanggal yang sama
+  const buatUraianPimpinan = (tgl, pimpinanUsername) => {
+    const tugas = [];
+    agendas.filter(a => a.isLembur && a.date === tgl && a.userId !== pimpinanUsername && a.lemburStatus !== 'ditolak')
+      .forEach(a => {
+        const t = (a.taskName || '').trim();
+        if (!t) return;
+        const baris = /^monitoring/i.test(t) ? t : `Monitoring ${t.charAt(0).toLowerCase()}${t.slice(1)}`;
+        if (!tugas.includes(baris)) tugas.push(baris);
+      });
+    return tugas.join('\n');
   };
   const cekSiapCetakLembur = (ym, data, judul) => {
     if (ym < REKAP_PRESENSI_MULAI) { alert(`${judul} berlaku mulai periode Oktober 2026.`); return false; }
@@ -3883,7 +3910,7 @@ const exportRekapKJKTahunan = async () => {
                 // Lembur tanpa pengajuan: presensi menunjukkan jam lembur > 0, tapi tidak ada agenda lembur di tanggal itu
                 const adaPengajuan = new Set(agendas.filter(a => a.isLembur && (a.date || '').startsWith(monthPrefix)).map(a => presensiKey(a.userId, a.date)));
                 const tanpaPengajuan = Object.values(lemburPresensi)
-                  .filter(r => r && r.userId && (r.date || '').startsWith(monthPrefix) && !adaPengajuan.has(presensiKey(r.userId, r.date)))
+                  .filter(r => r && r.userId && (r.date || '').startsWith(monthPrefix) && !adaPengajuan.has(presensiKey(r.userId, r.date)) && !users.some(u => u.username === r.userId && u.role === 'pimpinan'))
                   .map(r => ({ r, pr: getPresensiLembur(r.userId, r.date) }))
                   .filter(x => x.pr.jamLembur > 0)
                   .sort((x, y) => (x.r.date).localeCompare(y.r.date));
@@ -3965,19 +3992,19 @@ const exportRekapKJKTahunan = async () => {
                     {/* TABEL PER PEGAWAI */}
                     {monthPrefix >= REKAP_PRESENSI_MULAI && (dataBulan.pegawai.length === 0 ? (
                       <div className="bg-white rounded-2xl border border-dashed border-slate-200 p-10 text-center">
-                        <p className="text-[11px] font-semibold text-slate-400">Belum ada pengajuan lembur (menunggu/disetujui) pada {periodeLabel}.</p>
+                        <p className="text-[11px] font-semibold text-slate-400">Belum ada pengajuan lembur (menunggu/disetujui) atau lembur pimpinan pada {periodeLabel}.</p>
                       </div>
                     ) : dataBulan.pegawai.map(pg => {
                       const tglList = Object.keys(dataBulan.perPegawai[pg.username]).sort();
-                      const totalDisetujui = tglList.filter(t => dataBulan.statusPerTanggal[presensiKey(pg.username, t)] === 'disetujui').reduce((n, t) => n + (getPresensiLembur(pg.username, t).jamLembur || 0), 0);
+                      const totalDisetujui = tglList.filter(t => ['disetujui', 'pimpinan'].includes(dataBulan.statusPerTanggal[presensiKey(pg.username, t)])).reduce((n, t) => n + (getPresensiLembur(pg.username, t).jamLembur || 0), 0);
                       return (
                       <div key={pg.username} className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
                         <div className="px-5 md:px-6 py-4 bg-slate-50 border-b border-slate-100 flex items-center justify-between gap-3">
                           <div>
                             <p className="text-xs font-semibold text-slate-700">{pg.name}</p>
-                            <p className="text-[9px] text-slate-400 mt-0.5">{tglList.length} hari pengajuan lembur</p>
+                            <p className="text-[9px] text-slate-400 mt-0.5">{pg.isPimpinan ? `${tglList.length} hari lembur (pimpinan, tanpa pengajuan \u2014 dari presensi)` : `${tglList.length} hari pengajuan lembur`}</p>
                           </div>
-                          <p className="text-[10px] text-slate-500 text-right">Total disetujui<br/><span className="text-sm font-semibold text-slate-800">{totalDisetujui} jam</span></p>
+                          <p className="text-[10px] text-slate-500 text-right">{pg.isPimpinan ? 'Total jam lembur' : 'Total disetujui'}<br/><span className="text-sm font-semibold text-slate-800">{totalDisetujui} jam</span></p>
                         </div>
                         <div className="overflow-x-auto">
                           <table className="w-full text-left min-w-[900px]">
@@ -3997,13 +4024,15 @@ const exportRekapKJKTahunan = async () => {
                                 const pr = getPresensiLembur(pg.username, tgl);
                                 const libur = isHariLiburLembur(tgl);
                                 const stp = dataBulan.statusPerTanggal[presensiKey(pg.username, tgl)];
+                                const recPim = pg.isPimpinan ? (lemburPresensi[presensiKey(pg.username, tgl)] || {}) : null;
                                 return (
-                                  <tr key={tgl} className={`border-b border-slate-50 ${libur ? 'bg-sky-50' : ''}`}>
+                                  <React.Fragment key={tgl}>
+                                  <tr className={`${pg.isPimpinan ? '' : 'border-b border-slate-50'} ${libur ? 'bg-sky-50' : ''}`}>
                                     <td className="px-4 py-2.5">
                                       <p className="text-[11px] font-semibold text-slate-700">{tgl}</p>
                                       <p className={`text-[9px] ${libur ? 'text-sky-600 font-semibold' : 'text-slate-400'}`}>{NAMA_HARI[new Date(tgl + 'T00:00:00').getDay()]}{libur ? ` · ${daftarTanggalMerah[tgl] || 'Hari libur'}` : ''}</p>
                                     </td>
-                                    <td className="px-2 py-2.5"><span className={`text-[8px] font-semibold px-2 py-0.5 rounded ${stp === 'disetujui' ? 'bg-green-100 text-green-700' : 'bg-amber-100 text-amber-700'}`}>{stp === 'disetujui' ? 'Disetujui' : 'Menunggu'}</span></td>
+                                    <td className="px-2 py-2.5"><span className={`text-[8px] font-semibold px-2 py-0.5 rounded ${stp === 'disetujui' ? 'bg-green-100 text-green-700' : stp === 'pimpinan' ? 'bg-indigo-100 text-indigo-700' : 'bg-amber-100 text-amber-700'}`}>{stp === 'disetujui' ? 'Disetujui' : stp === 'pimpinan' ? 'Pimpinan' : 'Menunggu'}</span></td>
                                     <td className="px-2 py-2.5"><input type="time" step="1" disabled={!isAdmin} className={inputCls} value={pr.jamDatang} onChange={e => simpanPresensiLembur(pg.username, tgl, { jamDatang: e.target.value })}/></td>
                                     <td className="px-2 py-2.5"><input type="time" step="1" disabled={!isAdmin} className={inputCls} value={pr.jamPulang} onChange={e => simpanPresensiLembur(pg.username, tgl, { jamPulang: e.target.value })}/></td>
                                     <td className="px-2 py-2.5"><input key={`wfh-${pr.statusWFH}`} type="text" disabled={!isAdmin} className={`${inputCls} w-20`} defaultValue={pr.statusWFH} onBlur={e => { if (e.target.value !== pr.statusWFH) simpanPresensiLembur(pg.username, tgl, { statusWFH: e.target.value.trim().toUpperCase() }); }}/></td>
@@ -4029,6 +4058,29 @@ const exportRekapKJKTahunan = async () => {
                                       </div>
                                     </td>
                                   </tr>
+                                  {pg.isPimpinan && (
+                                    <tr className={`border-b border-slate-100 ${libur ? 'bg-sky-50' : ''}`}>
+                                      <td colSpan={7} className="px-4 pb-3">
+                                        <div className="flex flex-col md:flex-row gap-2 md:items-start">
+                                          <span className="text-[9px] font-semibold text-slate-400 md:w-28 shrink-0 md:pt-2">Uraian pekerjaan</span>
+                                          <textarea key={`ur-${recPim.uraianPimpinan || ''}`} rows={Math.max(2, String(recPim.uraianPimpinan || '').split('\n').length)} disabled={!isAdmin}
+                                            placeholder={isAdmin ? 'Tulis uraian pekerjaan lembur pimpinan (satu baris per pekerjaan), atau klik "Isi dari pekerjaan pegawai".' : 'Belum diisi Admin'}
+                                            defaultValue={recPim.uraianPimpinan || ''}
+                                            onBlur={e => { if (e.target.value !== (recPim.uraianPimpinan || '')) simpanPresensiLembur(pg.username, tgl, { uraianPimpinan: e.target.value.trim() }); }}
+                                            className="flex-1 p-2 bg-slate-50 border border-slate-200 rounded-lg text-[11px] outline-none focus:border-indigo-400 disabled:bg-transparent disabled:border-transparent"/>
+                                          {isAdmin && (
+                                            <button onClick={() => {
+                                              const usul = buatUraianPimpinan(tgl, pg.username);
+                                              if (!usul) { alert('Tidak ada pekerjaan lembur pegawai pada tanggal ini.'); return; }
+                                              if (recPim.uraianPimpinan && !window.confirm('Ganti uraian yang sudah ada dengan uraian dari pekerjaan pegawai?')) return;
+                                              simpanPresensiLembur(pg.username, tgl, { uraianPimpinan: usul });
+                                            }} className="shrink-0 bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-50 px-3 py-2 rounded-lg text-[10px] font-semibold">Isi dari pekerjaan pegawai</button>
+                                          )}
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  )}
+                                  </React.Fragment>
                                 );
                               })}
                             </tbody>
