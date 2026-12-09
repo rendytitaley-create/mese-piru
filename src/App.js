@@ -169,6 +169,30 @@ function getKGBStatus(kgbBulan, kgbTahun) {
   return { kgbLabel, monthsToProses, monthsToKGB, level };
 }
 
+// === UANG LEMBUR: tarif bawaan per golongan (bisa diubah Admin di menu Lembur > Uang Lembur) ===
+const TARIF_LEMBUR_BAWAAN = [
+  { kode: 'II', lembur: 24000, lemburL: 48000, makan: 35000 },
+  { kode: 'III', lembur: 30000, lemburL: 60000, makan: 37000 },
+  { kode: 'IV', lembur: 36000, lemburL: 72000, makan: 41000 }
+];
+const formatRupiah = (n) => 'Rp ' + Math.round(Number(n) || 0).toLocaleString('id-ID');
+
+// Tarif yang berlaku pada bulan ym ("YYYY-MM"): versi terakhir yang mulai berlaku <= ym.
+// Dengan begitu, mengubah tarif tidak mengubah hitungan bulan-bulan yang sudah lewat.
+function getTarifLemburPada(pengaturan, ym) {
+  const versi = (((pengaturan || {}).tarif_uang || {}).versi || []).filter(v => v && v.mulai && Array.isArray(v.gol));
+  const cocok = versi.filter(v => v.mulai <= ym).sort((a, b) => a.mulai.localeCompare(b.mulai));
+  return cocok.length ? cocok[cocok.length - 1].gol : TARIF_LEMBUR_BAWAAN;
+}
+
+// Golongan seorang pegawai pada bulan ym: ambil dari riwayat golongan (jika pernah diubah),
+// jika tidak ada riwayat pakai golongan saat ini.
+function getGolonganPada(u, ym) {
+  if (!u) return '';
+  const rw = (Array.isArray(u.golonganRiwayat) ? u.golonganRiwayat : []).filter(x => x && x.mulai <= ym).sort((a, b) => a.mulai.localeCompare(b.mulai));
+  return rw.length ? (rw[rw.length - 1].gol || '') : (u.golongan || '');
+}
+
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
@@ -254,7 +278,7 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
   
   const [isEditingUser, setIsEditingUser] = useState(false);
   const [currentUserId, setCurrentUserId] = useState(null);
-  const [newUser, setNewUser] = useState({ name: '', username: '', password: '', role: 'pegawai', jabatan: '', photoURL: '', assignedIKU: [], isDemo: false, kgbBulan: '', kgbTahun: '' });
+  const [newUser, setNewUser] = useState({ name: '', username: '', password: '', role: 'pegawai', jabatan: '', photoURL: '', assignedIKU: [], isDemo: false, kgbBulan: '', kgbTahun: '', golongan: '' });
 
   const [tempLinks, setTempLinks] = useState({});
 
@@ -291,6 +315,7 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
   const [lemburCetakFormat, setLemburCetakFormat] = useState('excel'); // 'excel' | 'pdf'
   const [migrasiLemburSelesai, setMigrasiLemburSelesai] = useState(false);
   // === BARU: UNGGAH PDF PRESENSI & TANGGAL MERAH ===
+  const [tarifDraft, setTarifDraft] = useState(null); // null = tidak sedang mengubah tarif uang lembur
   const [lemburPengaturan, setLemburPengaturan] = useState({}); // { tanggal_merah: { daftar: {YYYY-MM-DD: ket} }, nip_map: { map: {nip: username} } }
   const [presensiUploadHasil, setPresensiUploadHasil] = useState([]); // hasil baca PDF sebelum disimpan
   const [presensiUploadProses, setPresensiUploadProses] = useState(false);
@@ -988,6 +1013,162 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
     return true;
   };
 
+  // === BARU: UANG LEMBUR ===
+  // Aturan: uang lembur = jam x tarif per jam (hari kerja / hari libur) sesuai golongan;
+  // uang makan lembur 1x per hari untuk hari lembur minimal 2 jam.
+  // Yang dihitung hanya lembur berstatus DISETUJUI. Pimpinan ikut dihitung (tanpa pengajuan):
+  // semua tanggal yang menurut presensi ada jam lemburnya (> 0).
+  // Jam diambil dari presensi final (koreksi manual Admin menimpa hitungan otomatis).
+  const hitungUangLemburBulan = (ym) => {
+    const tarifList = getTarifLemburPada(lemburPengaturan, ym);
+    const tanggalPer = {}; // username -> Set tanggal
+    const tambah = (un, tgl) => { (tanggalPer[un] = tanggalPer[un] || new Set()).add(tgl); };
+    agendas.forEach(a => {
+      if (!a.isLembur || a.lemburStatus !== 'disetujui' || !(a.date || '').startsWith(ym)) return;
+      tambah(a.userId, a.date);
+    });
+    const pimpinanSet = new Set(users.filter(u => u.role === 'pimpinan').map(u => u.username));
+    Object.values(lemburPresensi).forEach(r => {
+      if (!r || !pimpinanSet.has(r.userId) || !(r.date || '').startsWith(ym)) return;
+      if (getPresensiLembur(r.userId, r.date).jamLembur > 0) tambah(r.userId, r.date);
+    });
+
+    const rows = [], rincian = [], peringatan = [];
+    const T = { hari: 0, jamK: 0, jamL: 0, hariMakan: 0, uLembur: 0, uMakan: 0, total: 0 };
+    Object.keys(tanggalPer).forEach(un => {
+      const u = users.find(x => x.username === un);
+      const nama = u ? u.name : un;
+      const gol = getGolonganPada(u, ym);
+      const tf = tarifList.find(t => t.kode === gol);
+      if (!tf) peringatan.push(`${nama}: golongan ${gol ? `"${gol}" tidak ada di daftar tarif` : 'belum diisi'}, uang lemburnya belum bisa dihitung.`);
+      const r = { username: un, nama, gol, isPimpinan: !!u && u.role === 'pimpinan', hari: 0, jamK: 0, jamL: 0, hariMakan: 0, uLembur: 0, uMakan: 0, total: 0 };
+      [...tanggalPer[un]].sort().forEach(tgl => {
+        const pr = getPresensiLembur(un, tgl);
+        const jam = Number(pr.jamLembur) || 0;
+        if (pr.jamLembur === null) { peringatan.push(`${nama}, ${formatTanggalPanjang(tgl)}: jam presensi belum diunggah, tidak dihitung.`); return; }
+        if (jam <= 0) { peringatan.push(`${nama}, ${formatTanggalPanjang(tgl)}: jam lembur 0, tidak dihitung.`); return; }
+        const libur = isHariLiburLembur(tgl);
+        const ul = tf ? jam * (Number(libur ? tf.lemburL : tf.lembur) || 0) : 0;
+        const um = tf && jam >= 2 ? (Number(tf.makan) || 0) : 0;
+        r.hari += 1; r.uLembur += ul; r.uMakan += um; r.total += ul + um;
+        if (libur) r.jamL += jam; else r.jamK += jam;
+        if (jam >= 2) r.hariMakan += 1;
+        rincian.push({ nama, gol, tgl, hari: NAMA_HARI[new Date(tgl + 'T00:00:00').getDay()], jenis: libur ? 'Hari libur' : 'Hari kerja', jam, ul, um, total: ul + um });
+      });
+      if (r.hari > 0 || !tf) rows.push(r);
+    });
+    rows.sort((a, b) => (b.isPimpinan - a.isPimpinan) || a.nama.localeCompare(b.nama));
+    rows.forEach(r => { ['hari', 'jamK', 'jamL', 'hariMakan', 'uLembur', 'uMakan', 'total'].forEach(k => { T[k] += r[k]; }); });
+    return { rows, rincian, T, peringatan, tarifList };
+  };
+
+  // Simpan tarif sebagai versi baru yang berlaku mulai bulan ym (bulan sebelumnya tidak berubah). Hanya Admin.
+  const simpanTarifLembur = async (ym, gol) => {
+    if (!user || user.role !== 'admin') return false;
+    const bersih = gol.map(t => ({ kode: String(t.kode || '').trim(), lembur: Number(t.lembur) || 0, lemburL: Number(t.lemburL) || 0, makan: Number(t.makan) || 0 })).filter(t => t.kode);
+    if (!bersih.length) { alert('Daftar tarif tidak boleh kosong.'); return false; }
+    if (new Set(bersih.map(t => t.kode.toLowerCase())).size !== bersih.length) { alert('Kode golongan tidak boleh sama.'); return false; }
+    const lama = (((lemburPengaturan || {}).tarif_uang || {}).versi || []).filter(v => v && v.mulai);
+    const versi = lama.filter(v => v.mulai !== ym);
+    if (!lama.length) versi.push({ mulai: '0000-00', gol: TARIF_LEMBUR_BAWAAN });
+    versi.push({ mulai: ym, gol: bersih });
+    versi.sort((a, b) => a.mulai.localeCompare(b.mulai));
+    try {
+      await safeSetDoc(doc(db, "lembur_pengaturan", "tarif_uang"), { versi, diubahOleh: user.name, diubahAt: serverTimestamp() });
+      return true;
+    } catch (err) {
+      if (err && err.message === 'demo-mode') return false;
+      console.error(err);
+      alert("Gagal menyimpan tarif uang lembur.");
+      return false;
+    }
+  };
+
+  // Cetak rekap uang lembur (Excel / PDF): Rekap per pegawai + Rincian per tanggal + Tarif yang dipakai
+  const exportUangLembur = async (ym, format = 'excel') => {
+    if (!user || !['admin', 'pimpinan'].includes(user.role)) return;
+    if (ym < REKAP_PRESENSI_MULAI) { alert('Rekap uang lembur berlaku mulai periode Oktober 2026.'); return; }
+    const d = hitungUangLemburBulan(ym);
+    if (d.rows.length === 0) { alert(`Belum ada lembur yang disetujui untuk ${namaBulanTahun(ym)}.`); return; }
+    if (d.peringatan.length > 0 && !window.confirm(`Ada ${d.peringatan.length} catatan (presensi belum ada / golongan belum diisi) untuk ${namaBulanTahun(ym)}.\n\nPegawai/tanggal terkait dihitung Rp 0.\n\nLanjutkan mencetak?`)) return;
+    const judul = 'REKAP UANG LEMBUR DAN UANG MAKAN LEMBUR PEGAWAI';
+    const subjudul = `BPS Kabupaten Seram Bagian Barat - Bulan ${namaBulanTahun(ym)}`;
+    const nama = `Uang_Lembur_${namaBulanTahun(ym).replace(/\s+/g, '_')}`;
+    const H1 = ['No', 'Nama', 'Gol', 'Hari Lembur', 'Jam Hari Kerja', 'Jam Hari Libur', 'Hari Dapat Uang Makan', 'Uang Lembur', 'Uang Makan Lembur', 'Jumlah'];
+    const H2 = ['No', 'Nama', 'Gol', 'Tanggal', 'Hari', 'Jenis Hari', 'Jam', 'Uang Lembur', 'Uang Makan Lembur', 'Jumlah'];
+    const T = d.T;
+    const jamTotal = d.rincian.reduce((s, r) => s + r.jam, 0);
+    const b1 = d.rows.map((r, i) => [i + 1, r.nama, r.gol || '-', r.hari, r.jamK, r.jamL, r.hariMakan, r.uLembur, r.uMakan, r.total]);
+    const f1 = ['', 'JUMLAH', '', T.hari, T.jamK, T.jamL, T.hariMakan, T.uLembur, T.uMakan, T.total];
+    const b2 = d.rincian.map((r, i) => [i + 1, r.nama, r.gol, r.tgl.split('-').reverse().join('/'), r.hari, r.jenis, r.jam, r.ul, r.um, r.total]);
+    const f2 = ['', 'JUMLAH', '', '', '', '', jamTotal, T.uLembur, T.uMakan, T.total];
+
+    if (format === 'pdf') {
+      const pdf = new jsPDF('l', 'mm', 'a4');
+      const W = pdf.internal.pageSize.getWidth();
+      const kepala = (t) => {
+        pdf.setFont('helvetica', 'bold'); pdf.setFontSize(12); pdf.text(t, W / 2, 14, { align: 'center' });
+        pdf.setFont('helvetica', 'normal'); pdf.setFontSize(10); pdf.text(subjudul, W / 2, 20, { align: 'center' });
+      };
+      const rp = (v) => Math.round(Number(v) || 0).toLocaleString('id-ID');
+      const gaya = { theme: 'grid', styles: { fontSize: 8, cellPadding: 1.6, lineColor: [150, 150, 150], lineWidth: 0.1, textColor: [20, 20, 20] }, headStyles: { fillColor: [31, 56, 100], textColor: 255, halign: 'center', valign: 'middle' }, footStyles: { fillColor: [240, 240, 240], textColor: [20, 20, 20], fontStyle: 'bold' }, margin: { left: 10, right: 10 } };
+      kepala(judul);
+      autoTable(pdf, { ...gaya, startY: 25, head: [H1],
+        body: b1.map(r => [r[0], r[1], r[2], r[3], r[4], r[5], r[6], rp(r[7]), rp(r[8]), rp(r[9])]),
+        foot: [[f1[0], f1[1], f1[2], f1[3], f1[4], f1[5], f1[6], rp(f1[7]), rp(f1[8]), rp(f1[9])]],
+        columnStyles: { 0: { halign: 'center', cellWidth: 9 }, 2: { halign: 'center' }, 3: { halign: 'right' }, 4: { halign: 'right' }, 5: { halign: 'right' }, 6: { halign: 'right' }, 7: { halign: 'right' }, 8: { halign: 'right' }, 9: { halign: 'right' } } });
+      const tl = d.tarifList.map(t => `Gol ${t.kode}: lembur ${rp(t.lembur)}/jam (kerja), ${rp(t.lemburL)}/jam (libur), makan ${rp(t.makan)}/hari`).join('   |   ');
+      pdf.setFontSize(7.5); pdf.setTextColor(90);
+      pdf.text(pdf.splitTextToSize(`Tarif: ${tl}. Uang makan lembur diberikan 1 kali per hari untuk hari lembur minimal 2 jam. Hanya lembur yang disetujui.`, W - 20), 10, pdf.lastAutoTable.finalY + 6);
+      pdf.setTextColor(20);
+      pdf.addPage(); kepala('RINCIAN LEMBUR PER TANGGAL');
+      autoTable(pdf, { ...gaya, startY: 25, head: [H2],
+        body: b2.map(r => [r[0], r[1], r[2], r[3], r[4], r[5], r[6], rp(r[7]), rp(r[8]), rp(r[9])]),
+        foot: [[f2[0], f2[1], f2[2], f2[3], f2[4], f2[5], f2[6], rp(f2[7]), rp(f2[8]), rp(f2[9])]],
+        columnStyles: { 0: { halign: 'center', cellWidth: 9 }, 2: { halign: 'center' }, 3: { halign: 'center' }, 4: { halign: 'center' }, 6: { halign: 'right' }, 7: { halign: 'right' }, 8: { halign: 'right' }, 9: { halign: 'right' } } });
+      const n = pdf.getNumberOfPages();
+      for (let i = 1; i <= n; i++) { pdf.setPage(i); pdf.setFontSize(7.5); pdf.setTextColor(120); pdf.text(`Halaman ${i} dari ${n}`, W - 10, pdf.internal.pageSize.getHeight() - 6, { align: 'right' }); }
+      pdf.save(`${nama}.pdf`);
+      return;
+    }
+
+    const wb = new ExcelJS.Workbook();
+    const thin = { style: 'thin', color: { argb: 'FF000000' } };
+    const border = { top: thin, left: thin, bottom: thin, right: thin };
+    const isiSheet = (ws, lebar, judulSheet, header, body, foot, kolomUang) => {
+      lebar.forEach((w, i) => { ws.getColumn(i + 1).width = w; });
+      const akhir = String.fromCharCode(64 + header.length);
+      ws.mergeCells(`A1:${akhir}1`); ws.getCell('A1').value = judulSheet; ws.getCell('A1').font = { name: 'Arial', size: 12, bold: true }; ws.getCell('A1').alignment = { horizontal: 'center' };
+      ws.mergeCells(`A2:${akhir}2`); ws.getCell('A2').value = subjudul; ws.getCell('A2').font = { name: 'Arial', size: 10 }; ws.getCell('A2').alignment = { horizontal: 'center' };
+      const hr = ws.getRow(4);
+      header.forEach((h, i) => { const c = hr.getCell(i + 1); c.value = h; c.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FFFFFFFF' } }; c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F3864' } }; c.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true }; c.border = border; });
+      hr.height = 32;
+      let r = 5;
+      [...body, foot].forEach((baris, bi) => {
+        const row = ws.getRow(r);
+        const adaFoot = bi === body.length;
+        baris.forEach((v, ci) => {
+          const c = row.getCell(ci + 1); c.value = v; c.border = border;
+          c.font = { name: 'Arial', size: 10, bold: adaFoot };
+          if (kolomUang.includes(ci)) { c.numFmt = '#,##0'; c.alignment = { horizontal: 'right' }; }
+          else if (ci === 1) c.alignment = { horizontal: 'left' };
+          else c.alignment = { horizontal: 'center' };
+          if (adaFoot) c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF0F0F0' } };
+        });
+        r++;
+      });
+    };
+    isiSheet(wb.addWorksheet('Rekap', { pageSetup: { orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 } }), [5, 32, 7, 11, 12, 12, 14, 16, 18, 16], judul, H1, b1, f1, [7, 8, 9]);
+    isiSheet(wb.addWorksheet('Rincian', { pageSetup: { orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 } }), [5, 32, 7, 13, 11, 12, 7, 16, 18, 16], 'RINCIAN LEMBUR PER TANGGAL', H2, b2, f2, [7, 8, 9]);
+    const wt = wb.addWorksheet('Tarif');
+    [10, 24, 24, 34].forEach((w, i) => { wt.getColumn(i + 1).width = w; });
+    wt.getCell('A1').value = 'TARIF YANG DIPAKAI'; wt.getCell('A1').font = { name: 'Arial', size: 12, bold: true };
+    ['Golongan', 'Lembur/jam hari kerja', 'Lembur/jam hari libur', 'Uang makan lembur/hari (minimal 2 jam)'].forEach((h, i) => { const c = wt.getRow(3).getCell(i + 1); c.value = h; c.font = { name: 'Arial', size: 10, bold: true }; c.border = border; });
+    d.tarifList.forEach((t, i) => { [t.kode, Number(t.lembur) || 0, Number(t.lemburL) || 0, Number(t.makan) || 0].forEach((v, ci) => { const c = wt.getRow(4 + i).getCell(ci + 1); c.value = v; c.border = border; c.font = { name: 'Arial', size: 10 }; if (ci > 0) c.numFmt = '#,##0'; }); });
+    const buffer = await wb.xlsx.writeBuffer();
+    saveAs(new Blob([buffer]), `${nama}.xlsx`);
+  };
+
   // === CETAK 1: REKAP PRESENSI LEMBUR (per pegawai, format Daftar Presensi) — Excel / PDF ===
   const exportRekapLemburPresensi = async (ym, format = 'excel') => {
     if (!user || user.role !== 'admin') return;
@@ -1513,7 +1694,17 @@ setPersistence(auth, browserSessionPersistence);
     e.preventDefault();
     try {
       if (isEditingUser && currentUserId) {
-        await safeUpdateDoc(doc(db, "users", currentUserId), { ...newUser, username: newUser.username.trim().toLowerCase() });
+        const lama = users.find(u => u.firestoreId === currentUserId) || {};
+        const payload = { ...newUser, username: newUser.username.trim().toLowerCase() };
+        const golLama = lama.golongan || '', golBaru = newUser.golongan || '';
+        if (golLama !== golBaru) {
+          // Simpan riwayat golongan supaya hitungan uang lembur bulan-bulan lalu tidak ikut berubah
+          const ymSekarang = formatDateLocal(new Date()).slice(0, 7);
+          let rw = Array.isArray(lama.golonganRiwayat) ? [...lama.golonganRiwayat] : [];
+          if (!rw.length && golLama) rw.push({ mulai: '0000-00', gol: golLama });
+          if (rw.length) { rw = rw.filter(x => x.mulai !== ymSekarang); rw.push({ mulai: ymSekarang, gol: golBaru }); payload.golonganRiwayat = rw; }
+        }
+        await safeUpdateDoc(doc(db, "users", currentUserId), payload);
         alert("Data pegawai diperbarui.");
       } else {
         await safeAddDoc(collection(db, "users"), { ...newUser, username: newUser.username.trim().toLowerCase(), createdAt: serverTimestamp() });
@@ -1548,7 +1739,7 @@ setPersistence(auth, browserSessionPersistence);
 };
 
   const resetReportForm = () => { setIsEditing(false); setCurrentReportId(null); setNewReport({ title: '', target: '', realisasi: '', satuan: '', keterangan: '', targetUser: '', originalAgendaId: '' }); };
-  const resetUserForm = () => { setIsEditingUser(false); setCurrentUserId(null); setNewUser({ name: '', username: '', password: '', role: 'pegawai', jabatan: '', photoURL: '', status: 'aktif', assignedIKU: [], isDemo: false, kgbBulan: '', kgbTahun: '' }); };
+  const resetUserForm = () => { setIsEditingUser(false); setCurrentUserId(null); setNewUser({ name: '', username: '', password: '', role: 'pegawai', jabatan: '', photoURL: '', status: 'aktif', assignedIKU: [], isDemo: false, kgbBulan: '', kgbTahun: '', golongan: '' }); };
 
   // Tandai KGB seorang pegawai sudah selesai diproses. Siklus berikutnya (2 tahun kemudian, bulan
   // yang sama) otomatis dijadwalkan, dan jadwal yang baru saja selesai dicatat ke riwayat (kgbRiwayat)
@@ -3893,8 +4084,9 @@ const exportRekapKJKTahunan = async () => {
               {/* BARU: PILIHAN TAMPILAN (Admin & Pimpinan) */}
               {canApproveLembur && (
                 <div className="flex gap-2 mb-6 bg-white p-1.5 rounded-xl border border-slate-100 shadow-sm w-fit">
-                  <button onClick={() => setLemburView('persetujuan')} className={`px-4 py-2 rounded-lg text-[11px] font-semibold ${lemburView !== 'presensi' ? 'bg-slate-800 text-white' : 'text-slate-500 hover:bg-slate-50'}`}>Persetujuan</button>
+                  <button onClick={() => setLemburView('persetujuan')} className={`px-4 py-2 rounded-lg text-[11px] font-semibold ${lemburView !== 'presensi' && lemburView !== 'uang' ? 'bg-slate-800 text-white' : 'text-slate-500 hover:bg-slate-50'}`}>Persetujuan</button>
                   <button onClick={() => setLemburView('presensi')} className={`px-4 py-2 rounded-lg text-[11px] font-semibold ${lemburView === 'presensi' ? 'bg-slate-800 text-white' : 'text-slate-500 hover:bg-slate-50'}`}>Jam Presensi & Cetak</button>
+                  <button onClick={() => setLemburView('uang')} className={`px-4 py-2 rounded-lg text-[11px] font-semibold ${lemburView === 'uang' ? 'bg-slate-800 text-white' : 'text-slate-500 hover:bg-slate-50'}`}>Uang Lembur</button>
                 </div>
               )}
 
@@ -4133,7 +4325,130 @@ const exportRekapKJKTahunan = async () => {
                 );
               })()}
 
-              {(!canApproveLembur || lemburView !== 'presensi') && (<>
+              {/* BARU: UANG LEMBUR — hanya lembur yang disetujui (pimpinan dihitung dari presensi); dilihat Admin & Pimpinan */}
+              {canApproveLembur && lemburView === 'uang' && (() => {
+                const isAdmin = user.role === 'admin';
+                const uang = hitungUangLemburBulan(monthPrefix);
+                const belumBerlaku = monthPrefix < REKAP_PRESENSI_MULAI;
+                const th = 'px-3 py-3 text-[9px] font-semibold text-slate-500 uppercase tracking-wide';
+                const td = 'px-3 py-3 text-[11px] text-slate-700';
+                const editing = tarifDraft !== null;
+                const ubahDraft = (i, k, v) => setTarifDraft(tarifDraft.map((t, idx) => idx === i ? { ...t, [k]: v } : t));
+                return (
+                  <div className="space-y-6 mb-8">
+                    <div className="bg-white p-6 rounded-2xl border border-slate-100 shadow-sm flex flex-wrap items-center justify-between gap-4">
+                      <div>
+                        <p className="text-[10px] font-semibold text-slate-400 uppercase tracking-wide">Total uang lembur {periodeLabel}</p>
+                        <p className="text-2xl font-semibold text-indigo-700 mt-1">{formatRupiah(uang.T.total)}</p>
+                        <p className="text-[10px] text-slate-400 mt-1 max-w-xl">Hanya lembur yang disetujui; pimpinan dihitung dari presensi. Uang makan diberikan 1x per hari untuk lembur minimal 2 jam.</p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <select value={lemburCetakFormat} onChange={e => setLemburCetakFormat(e.target.value)} className="p-2 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-600 shadow-sm outline-none">
+                          <option value="excel">Excel</option>
+                          <option value="pdf">PDF</option>
+                        </select>
+                        <button onClick={() => exportUangLembur(monthPrefix, lemburCetakFormat)} className="px-4 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5 shadow-sm bg-indigo-600 hover:bg-indigo-700 text-white">
+                          <Download size={14}/> Unduh Rekap
+                        </button>
+                      </div>
+                    </div>
+
+                    {belumBerlaku && (
+                      <div className="bg-slate-50 border border-slate-200 text-slate-500 rounded-2xl p-4 text-[11px]">Rekap uang lembur berlaku mulai periode Oktober 2026 (sejak lembur wajib disetujui). Pilih bulan Oktober 2026 atau sesudahnya.</div>
+                    )}
+
+                    {!belumBerlaku && uang.peringatan.length > 0 && (
+                      <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4">
+                        <p className="text-[11px] font-semibold text-amber-800 mb-2">Perlu dilengkapi ({uang.peringatan.length})</p>
+                        <ul className="space-y-1 max-h-40 overflow-y-auto">
+                          {uang.peringatan.map((p, i) => <li key={i} className="text-[10px] text-amber-700">{p}</li>)}
+                        </ul>
+                      </div>
+                    )}
+
+                    <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-x-auto">
+                      <table className="w-full text-left min-w-[780px]">
+                        <thead className="bg-slate-50">
+                          <tr>
+                            <th className={th}>No</th><th className={th}>Nama</th><th className={th}>Gol</th>
+                            <th className={`${th} text-right`}>Hari</th><th className={`${th} text-right`}>Jam kerja</th><th className={`${th} text-right`}>Jam libur</th><th className={`${th} text-right`}>Hari uang makan</th>
+                            <th className={`${th} text-right`}>Uang lembur</th><th className={`${th} text-right`}>Uang makan</th><th className={`${th} text-right`}>Jumlah</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {!belumBerlaku && uang.rows.length === 0 && (
+                            <tr><td colSpan={10} className="px-3 py-8 text-center text-[11px] text-slate-400">Belum ada lembur yang disetujui pada {periodeLabel}.</td></tr>
+                          )}
+                          {!belumBerlaku && uang.rows.map((r, i) => (
+                            <tr key={r.username} className="border-t border-slate-50">
+                              <td className={td}>{i + 1}</td>
+                              <td className={`${td} font-semibold`}>{r.nama}{r.isPimpinan && <span className="ml-1.5 text-[8px] font-semibold text-indigo-600 bg-indigo-50 px-1.5 py-0.5 rounded">Pimpinan</span>}</td>
+                              <td className={td}>{r.gol || <span className="text-red-500 font-semibold">-</span>}</td>
+                              <td className={`${td} text-right`}>{r.hari}</td><td className={`${td} text-right`}>{r.jamK}</td><td className={`${td} text-right`}>{r.jamL}</td><td className={`${td} text-right`}>{r.hariMakan}</td>
+                              <td className={`${td} text-right`}>{formatRupiah(r.uLembur)}</td><td className={`${td} text-right`}>{formatRupiah(r.uMakan)}</td><td className={`${td} text-right font-semibold`}>{formatRupiah(r.total)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                        {!belumBerlaku && uang.rows.length > 0 && (
+                          <tfoot className="bg-indigo-50">
+                            <tr>
+                              <td className={`${td} font-semibold`} colSpan={3}>Jumlah</td>
+                              <td className={`${td} text-right font-semibold`}>{uang.T.hari}</td><td className={`${td} text-right font-semibold`}>{uang.T.jamK}</td><td className={`${td} text-right font-semibold`}>{uang.T.jamL}</td><td className={`${td} text-right font-semibold`}>{uang.T.hariMakan}</td>
+                              <td className={`${td} text-right font-semibold`}>{formatRupiah(uang.T.uLembur)}</td><td className={`${td} text-right font-semibold`}>{formatRupiah(uang.T.uMakan)}</td><td className={`${td} text-right font-semibold text-indigo-700`}>{formatRupiah(uang.T.total)}</td>
+                            </tr>
+                          </tfoot>
+                        )}
+                      </table>
+                    </div>
+
+                    <div className="bg-white p-6 rounded-2xl border border-slate-100 shadow-sm">
+                      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                        <div>
+                          <p className="text-[11px] font-semibold text-slate-700">Tarif per golongan</p>
+                          <p className="text-[10px] text-slate-400 mt-0.5">{editing ? `Perubahan berlaku mulai ${periodeLabel} dan seterusnya; bulan sebelumnya tidak berubah.` : `Tarif yang berlaku pada ${periodeLabel}. Golongan tiap pegawai diisi di menu Pegawai.`}</p>
+                        </div>
+                        {isAdmin && !editing && (
+                          <button onClick={() => setTarifDraft(uang.tarifList.map(t => ({ ...t })))} className="px-4 py-2 rounded-lg text-[11px] font-semibold bg-slate-800 text-white flex items-center gap-1.5"><Edit3 size={12}/> Ubah Tarif</button>
+                        )}
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left min-w-[560px]">
+                          <thead className="bg-slate-50">
+                            <tr><th className={th}>Golongan</th><th className={`${th} text-right`}>Lembur/jam (kerja)</th><th className={`${th} text-right`}>Lembur/jam (libur)</th><th className={`${th} text-right`}>Uang makan/hari</th></tr>
+                          </thead>
+                          <tbody>
+                            {!editing && uang.tarifList.map(t => (
+                              <tr key={t.kode} className="border-t border-slate-50">
+                                <td className={`${td} font-semibold`}>{t.kode}</td>
+                                <td className={`${td} text-right`}>{formatRupiah(t.lembur)}</td><td className={`${td} text-right`}>{formatRupiah(t.lemburL)}</td><td className={`${td} text-right`}>{formatRupiah(t.makan)}</td>
+                              </tr>
+                            ))}
+                            {editing && tarifDraft.map((t, i) => (
+                              <tr key={i} className="border-t border-slate-50">
+                                <td className={td}><input type="text" value={t.kode} onChange={e => ubahDraft(i, 'kode', e.target.value)} className="w-24 p-2 bg-slate-50 rounded-lg border border-slate-200 text-[11px] font-semibold outline-none" /></td>
+                                {['lembur', 'lemburL', 'makan'].map(k => (
+                                  <td key={k} className={`${td} text-right`}><input type="number" min="0" value={t[k]} onChange={e => ubahDraft(i, k, e.target.value)} className="w-28 p-2 bg-slate-50 rounded-lg border border-slate-200 text-[11px] text-right outline-none" /></td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      {editing && (
+                        <div className="flex flex-wrap items-center gap-2 mt-4">
+                          <button onClick={() => { const kode = window.prompt('Kode golongan baru (contoh: PPPK IX):'); if (kode && kode.trim()) setTarifDraft([...tarifDraft, { kode: kode.trim(), lembur: 0, lemburL: 0, makan: 0 }]); }} className="px-4 py-2 rounded-lg text-[11px] font-semibold border border-slate-200 text-slate-600 flex items-center gap-1.5"><Plus size={12}/> Tambah Golongan</button>
+                          <span className="flex-1"></span>
+                          <button onClick={() => setTarifDraft(null)} className="px-4 py-2 rounded-lg text-[11px] font-semibold text-slate-500 hover:bg-slate-50">Batal</button>
+                          <button onClick={async () => { const ok = await simpanTarifLembur(monthPrefix, tarifDraft); if (ok) setTarifDraft(null); }} className="px-4 py-2 rounded-lg text-[11px] font-semibold bg-indigo-600 text-white">Simpan Tarif</button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
+
+              {(!canApproveLembur || (lemburView !== 'presensi' && lemburView !== 'uang')) && (<>
               {/* BARU: PANEL BATAS WAKTU & AKSES ENTRI LEMBUR */}
               {(() => {
                 const aksesSaya = getAksesLembur(monthPrefix, user.username);
@@ -4618,7 +4933,8 @@ const exportRekapKJKTahunan = async () => {
                                   assignedIKU: u.assignedIKU || [],
                                   isDemo: !!u.isDemo,
                                   kgbBulan: u.kgbBulan || '',
-                                  kgbTahun: u.kgbTahun || ''
+                                  kgbTahun: u.kgbTahun || '',
+                                  golongan: u.golongan || ''
                                 }); 
                                 setShowUserModal(true); 
                               }} 
@@ -5287,6 +5603,22 @@ const exportRekapKJKTahunan = async () => {
                 <select className="w-full p-5 bg-slate-50 rounded-2xl outline-none font-semibold text-slate-600 border border-slate-100 text-center" value={newUser.role} onChange={e => setNewUser({...newUser, role: e.target.value})}>
                     <option value="pegawai">Pegawai</option><option value="ketua">Ketua Tim</option><option value="pimpinan">Pimpinan</option><option value="admin">Admin</option>
                 </select>
+
+                <div className="bg-indigo-50 rounded-2xl p-5 text-left space-y-3 border border-indigo-100">
+                  <p className="text-[10px] font-semibold text-indigo-700">Golongan (untuk perhitungan uang lembur)</p>
+                  <select
+                    className="w-full p-4 bg-white rounded-xl outline-none text-xs font-semibold border border-indigo-200"
+                    value={newUser.golongan || ''}
+                    onChange={e => setNewUser({...newUser, golongan: e.target.value})}
+                  >
+                    <option value="">Belum diisi</option>
+                    {(() => {
+                      const daftar = getTarifLemburPada(lemburPengaturan, formatDateLocal(new Date()).slice(0, 7)).map(t => t.kode);
+                      if (newUser.golongan && !daftar.includes(newUser.golongan)) daftar.push(newUser.golongan);
+                      return daftar.map(k => <option key={k} value={k}>{k}</option>);
+                    })()}
+                  </select>
+                </div>
 
                 <div className="bg-teal-50 rounded-2xl p-5 text-left space-y-3 border border-teal-100">
                   <p className="text-[10px] font-semibold text-teal-700">Kenaikan Gaji Berkala (KGB) Berikutnya</p>
