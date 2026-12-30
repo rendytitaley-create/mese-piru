@@ -10,7 +10,7 @@ import {
   ShieldCheck, Loader2, Plus, X, BarChart3, FileText, 
   LogOut, Trash2, Edit3, TrendingUp, Clock, Zap, UserPlus, Users, Download, ClipboardCheck, CheckCircle2,
   LayoutDashboard, User, Camera, KeyRound, AlertCircle, Eye, EyeOff, ImageIcon, Link, Copy, ExternalLink, Search, FileSpreadsheet, Award, Trophy, Star, Heart, Megaphone, Play,
-  Calendar as CalendarIcon, ChevronLeft, ChevronRight, CheckSquare, Send, RotateCcw, History, CalendarClock, Upload
+  Calendar as CalendarIcon, ChevronLeft, ChevronRight, CheckSquare, Send, RotateCcw, History, CalendarClock, Upload, Target, Network
 } from 'lucide-react';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
@@ -317,6 +317,13 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
   // === BARU: UNGGAH PDF PRESENSI & TANGGAL MERAH ===
   const [tarifDraft, setTarifDraft] = useState(null); // null = tidak sedang mengubah tarif uang lembur
   const [backupProses, setBackupProses] = useState(''); // pesan progres backup ('' = tidak sedang backup)
+  // === BARU (2027): TARGET KERJA BERJENJANG — TAHAP 1: DATA TIM & TARGET BULANAN TIM ===
+  const [timKerja, setTimKerja] = useState([]); // koleksi tim_kerja
+  const [targetTim, setTargetTim] = useState([]); // koleksi target_tim
+  const [targetView, setTargetView] = useState('target'); // 'target' | 'tim'
+  const [timForm, setTimForm] = useState(null); // null = tidak sedang mengisi form tim
+  const [targetForm, setTargetForm] = useState(null); // null = tidak sedang mengisi form target
+  const [alokasiForm, setAlokasiForm] = useState(null); // { targetId, nilai: {username: volume} } — Tahap 2
   const [lemburPengaturan, setLemburPengaturan] = useState({}); // { tanggal_merah: { daftar: {YYYY-MM-DD: ket} }, nip_map: { map: {nip: username} } }
   const [presensiUploadHasil, setPresensiUploadHasil] = useState([]); // hasil baca PDF sebelum disimpan
   const [presensiUploadProses, setPresensiUploadProses] = useState(false);
@@ -436,6 +443,18 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
       setLemburPresensi(data);
     });
     return () => unsubPresensiLembur();
+  }, [user]);
+
+  // === BARU (2027): LISTENER DATA TIM & TARGET BULANAN TIM ===
+  useEffect(() => {
+    if (!user) return;
+    const unsubTim = onSnapshot(collection(db, "tim_kerja"), (snap) => {
+      setTimKerja(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    });
+    const unsubTarget = onSnapshot(collection(db, "target_tim"), (snap) => {
+      setTargetTim(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    });
+    return () => { unsubTim(); unsubTarget(); };
   }, [user]);
 
   // === BARU: LISTENER PENGATURAN LEMBUR (daftar tanggal merah & pemetaan NIP -> pegawai) ===
@@ -1022,7 +1041,9 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
     { nama: 'settings', ket: 'Pengaturan aplikasi' },
     { nama: 'lembur_akses', ket: 'Buka/tutup akses entri lembur' },
     { nama: 'lembur_presensi', ket: 'Jam presensi lembur' },
-    { nama: 'lembur_pengaturan', ket: 'Tanggal merah, tarif uang lembur, pemetaan NIP' }
+    { nama: 'lembur_pengaturan', ket: 'Tanggal merah, tarif uang lembur, pemetaan NIP' },
+    { nama: 'tim_kerja', ket: 'Data tim kerja (ketua & anggota)' },
+    { nama: 'target_tim', ket: 'Target bulanan tim (rutin & adhoc)' }
   ];
   // Ubah nilai Firestore menjadi bentuk yang bisa disimpan di JSON (Timestamp -> penanda + waktu ISO)
   const keNilaiBackup = (v) => {
@@ -1111,6 +1132,228 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
     } finally {
       setBackupProses('');
     }
+  };
+
+  // ================================================================
+  // === BARU (2027): TARGET KERJA BERJENJANG — TAHAP 1 ===
+  // Alur: Admin mengatur Tim -> Ketua Tim menyusun target bulanan (rutin/adhoc) -> diajukan ->
+  //       Pimpinan menyetujui / mengembalikan dengan catatan.
+  // Hanya berlaku mulai periode Januari 2027; periode sebelumnya tetap memakai alur lama.
+  // ================================================================
+  const TARGET_TIM_MULAI = '2027-01';
+  const namaPegawai = (un) => (users.find(u => u.username === un) || {}).name || un || '-';
+  const timAktif = timKerja.filter(t => t.aktif !== false).sort((a, b) => (a.nama || '').localeCompare(b.nama || ''));
+  const isKetuaTim = (tim) => !!user && tim && tim.ketua === user.username;
+  const timSayaPimpin = !user ? [] : timAktif.filter(t => t.ketua === user.username);
+  const timSayaIkuti = !user ? [] : timAktif.filter(t => t.ketua === user.username || (t.anggota || []).includes(user.username));
+  const targetPendingCount = !user || user.role !== 'pimpinan' ? 0 : targetTim.filter(t => t.status === 'diajukan').length;
+  const riwayatTarget = (aksi, catatan = '') => ({ aksi, oleh: user ? user.name : '', waktu: new Date().toISOString(), catatan });
+  const STATUS_TARGET = {
+    draf: { label: 'Draf', cls: 'bg-slate-100 text-slate-600' },
+    diajukan: { label: 'Menunggu Persetujuan', cls: 'bg-amber-100 text-amber-700' },
+    disetujui: { label: 'Disetujui', cls: 'bg-green-100 text-green-700' },
+    dikembalikan: { label: 'Dikembalikan', cls: 'bg-red-100 text-red-700' }
+  };
+
+  // --- Data Tim (Admin) ---
+  const simpanTim = async () => {
+    if (!user || user.role !== 'admin' || !timForm) return;
+    const nama = (timForm.nama || '').trim();
+    if (!nama) { alert('Nama tim wajib diisi.'); return; }
+    if (!timForm.ketua) { alert('Ketua tim wajib dipilih.'); return; }
+    const anggota = (timForm.anggota || []).filter(un => un !== timForm.ketua);
+    const iku = String(timForm.ikuText || '').split('\n').map(x => x.trim()).filter(Boolean);
+    const data = { nama, ketua: timForm.ketua, anggota, iku, aktif: timForm.aktif !== false, diubahOleh: user.name, diubahAt: serverTimestamp() };
+    try {
+      if (timForm.id) await safeUpdateDoc(doc(db, "tim_kerja", timForm.id), data);
+      else await safeAddDoc(collection(db, "tim_kerja"), { ...data, createdAt: serverTimestamp() });
+      setTimForm(null);
+    } catch (err) {
+      if (err && err.message === 'demo-mode') return;
+      console.error(err); alert('Gagal menyimpan data tim.');
+    }
+  };
+  const hapusTim = async (tim) => {
+    if (!user || user.role !== 'admin') return;
+    const adaTarget = targetTim.some(t => t.timId === tim.id);
+    if (adaTarget) {
+      if (!window.confirm(`Tim "${tim.nama}" sudah memiliki target. Tim tidak dihapus, tetapi DINONAKTIFKAN (data target tetap tersimpan). Lanjutkan?`)) return;
+      try { await safeUpdateDoc(doc(db, "tim_kerja", tim.id), { aktif: false, diubahOleh: user.name, diubahAt: serverTimestamp() }); } catch (err) { if (!(err && err.message === 'demo-mode')) alert('Gagal menonaktifkan tim.'); }
+      return;
+    }
+    if (!window.confirm(`Hapus tim "${tim.nama}"?`)) return;
+    try { await safeDeleteDoc(doc(db, "tim_kerja", tim.id)); } catch (err) { if (!(err && err.message === 'demo-mode')) alert('Gagal menghapus tim.'); }
+  };
+
+  // --- Target Bulanan Tim (Ketua menyusun) ---
+  const simpanTargetTim = async () => {
+    if (!user || !targetForm) return;
+    const tim = timKerja.find(t => t.id === targetForm.timId);
+    if (!isKetuaTim(tim)) { alert('Hanya ketua tim yang dapat menyusun target tim ini.'); return; }
+    const uraian = (targetForm.uraian || '').trim();
+    const volume = Number(targetForm.volume);
+    if (!uraian) { alert('Uraian kegiatan wajib diisi.'); return; }
+    if (!volume || volume <= 0) { alert('Volume target harus lebih dari 0.'); return; }
+    if (!(targetForm.satuan || '').trim()) { alert('Satuan wajib diisi.'); return; }
+    const data = { uraian, volume, satuan: targetForm.satuan.trim(), jenis: targetForm.jenis === 'adhoc' ? 'adhoc' : 'rutin', iku: targetForm.iku || '', keterangan: (targetForm.keterangan || '').trim() };
+    try {
+      if (targetForm.id) {
+        const lama = targetTim.find(t => t.id === targetForm.id) || {};
+        if (!['draf', 'dikembalikan'].includes(lama.status)) { alert('Target yang sudah diajukan/disetujui tidak dapat diubah.'); return; }
+        await safeUpdateDoc(doc(db, "target_tim", targetForm.id), { ...data, diubahAt: serverTimestamp(), riwayat: arrayUnion(riwayatTarget('Diubah')) });
+      } else {
+        await safeAddDoc(collection(db, "target_tim"), {
+          ...data, timId: tim.id, ym: targetForm.ym, status: 'draf', dibuatOleh: user.name, dibuatUsername: user.username,
+          catatanPimpinan: '', createdAt: serverTimestamp(), riwayat: [riwayatTarget(data.jenis === 'adhoc' ? 'Dibuat (pekerjaan tambahan/adhoc)' : 'Dibuat')]
+        });
+      }
+      setTargetForm(null);
+    } catch (err) {
+      if (err && err.message === 'demo-mode') return;
+      console.error(err); alert('Gagal menyimpan target.');
+    }
+  };
+  const hapusTargetTim = async (t) => {
+    const tim = timKerja.find(x => x.id === t.timId);
+    if (!isKetuaTim(tim) || !['draf', 'dikembalikan'].includes(t.status)) return;
+    if (!window.confirm(`Hapus target "${t.uraian}"?`)) return;
+    try { await safeDeleteDoc(doc(db, "target_tim", t.id)); } catch (err) { if (!(err && err.message === 'demo-mode')) alert('Gagal menghapus target.'); }
+  };
+  const ajukanTargetTim = async (items) => {
+    const siap = items.filter(t => ['draf', 'dikembalikan'].includes(t.status));
+    if (siap.length === 0) return;
+    if (!window.confirm(`Ajukan ${siap.length} target ke Pimpinan untuk disetujui?`)) return;
+    try {
+      const batch = writeBatch(db);
+      siap.forEach(t => batch.update(doc(db, "target_tim", t.id), { status: 'diajukan', diajukanOleh: user.name, diajukanAt: serverTimestamp(), riwayat: arrayUnion(riwayatTarget(t.status === 'dikembalikan' ? 'Diajukan ulang' : 'Diajukan ke Pimpinan')) }));
+      await safeBatchCommit(batch);
+    } catch (err) { if (!(err && err.message === 'demo-mode')) alert('Gagal mengajukan target.'); }
+  };
+  const salinTargetRutinBulanLalu = async (tim, ym) => {
+    if (!isKetuaTim(tim)) return;
+    const [y, m] = ym.split('-').map(Number);
+    const d = new Date(y, m - 2, 1);
+    const ymLalu = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    const sumber = targetTim.filter(t => t.timId === tim.id && t.ym === ymLalu && t.jenis !== 'adhoc' && t.status === 'disetujui');
+    if (sumber.length === 0) { alert(`Tidak ada target rutin yang disetujui pada ${namaBulanTahun(ymLalu)} untuk disalin.`); return; }
+    const sudahAda = new Set(targetTim.filter(t => t.timId === tim.id && t.ym === ym).map(t => (t.uraian || '').toLowerCase()));
+    const baru = sumber.filter(t => !sudahAda.has((t.uraian || '').toLowerCase()));
+    if (baru.length === 0) { alert('Semua target rutin bulan lalu sudah ada di bulan ini.'); return; }
+    if (!window.confirm(`Salin ${baru.length} target rutin dari ${namaBulanTahun(ymLalu)} sebagai DRAF di ${namaBulanTahun(ym)}? Volume dapat disesuaikan sebelum diajukan.`)) return;
+    try {
+      const batch = writeBatch(db);
+      baru.forEach(t => batch.set(doc(collection(db, "target_tim")), {
+        timId: tim.id, ym, uraian: t.uraian, volume: t.volume, satuan: t.satuan, jenis: 'rutin', iku: t.iku || '', keterangan: t.keterangan || '',
+        status: 'draf', dibuatOleh: user.name, dibuatUsername: user.username, catatanPimpinan: '', disalinDari: t.id,
+        createdAt: serverTimestamp(), riwayat: [riwayatTarget(`Disalin dari ${namaBulanTahun(ymLalu)}`)]
+      }));
+      await safeBatchCommit(batch);
+    } catch (err) { if (!(err && err.message === 'demo-mode')) alert('Gagal menyalin target.'); }
+  };
+
+  // ================================================================
+  // === TAHAP 2: ALOKASI TARGET KE ANGGOTA -> ENTRI PEKERJAAN ===
+  // Ketua tim membagi target yang sudah disetujui ke anggota. Setiap alokasi otomatis menjadi
+  // baris Entri Pekerjaan (reports) milik anggota (sumber: 'alokasi', targetTimId), sehingga alur
+  // pengisian realisasi & penilaian Ketua/Pimpinan yang sudah ada tetap dipakai apa adanya.
+  // ================================================================
+  const laporanDariTarget = (t) => reports.filter(r => r.targetTimId === t.id);
+  const realisasiTarget = (t) => laporanDariTarget(t).reduce((n, r) => n + (Number(r.realisasi) || 0), 0);
+  const ymSebelumnya = (ym) => { const [y, m] = ym.split('-').map(Number); const d = new Date(y, m - 2, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
+  const simpanAlokasi = async () => {
+    if (!user || !alokasiForm) return;
+    const t = targetTim.find(x => x.id === alokasiForm.targetId);
+    const tim = t && timKerja.find(x => x.id === t.timId);
+    if (!t || !isKetuaTim(tim) || t.status !== 'disetujui') { alert('Alokasi hanya dapat dilakukan ketua tim untuk target yang sudah disetujui.'); return; }
+    const entri = Object.entries(alokasiForm.nilai || {}).map(([un, v]) => [un, Number(v) || 0]).filter(([, v]) => v > 0);
+    const total = entri.reduce((n, [, v]) => n + v, 0);
+    if (entri.length === 0) { alert('Isi volume untuk minimal satu anggota.'); return; }
+    if (total !== Number(t.volume) && !window.confirm(`Total alokasi (${total}) ${total < t.volume ? 'KURANG dari' : 'MELEBIHI'} target (${t.volume} ${t.satuan}). Tetap simpan?`)) return;
+    const [y, m] = t.ym.split('-').map(Number);
+    const ada = {}; laporanDariTarget(t).forEach(r => { ada[r.userId] = r; });
+    const peringatan = [];
+    try {
+      const batch = writeBatch(db);
+      entri.forEach(([un, vol]) => {
+        const u = users.find(x => x.username === un) || {};
+        const r = ada[un];
+        if (r) {
+          if (Number(r.target) === vol) return;
+          if (r.status !== 'pending') { peringatan.push(`${u.name || un}: pekerjaan sudah dinilai, target tidak diubah.`); return; }
+          batch.update(doc(db, "reports", r.id), { target: vol, title: t.uraian, satuan: t.satuan });
+        } else {
+          batch.set(doc(collection(db, "reports")), {
+            title: t.uraian, target: vol, realisasi: 0, satuan: t.satuan, keterangan: '',
+            userId: un, userName: u.name || un, userRole: u.role || 'pegawai', month: m, year: y,
+            status: 'pending', nilaiKetua: 0, nilaiPimpinan: 0, createdAt: serverTimestamp(),
+            sumber: 'alokasi', targetTimId: t.id, timId: tim.id, timNama: tim.nama, jenisTarget: t.jenis || 'rutin'
+          });
+        }
+      });
+      Object.values(ada).forEach(r => {
+        if (entri.some(([un]) => un === r.userId)) return;
+        if (r.status === 'pending' && !(Number(r.realisasi) > 0)) batch.delete(doc(db, "reports", r.id));
+        else peringatan.push(`${namaPegawai(r.userId)}: sudah ada realisasi/penilaian, pekerjaannya tidak dihapus.`);
+      });
+      const peta = {}; entri.forEach(([un, v]) => { peta[un] = v; });
+      batch.update(doc(db, "target_tim", t.id), {
+        alokasi: peta, alokasiDiubahAt: serverTimestamp(),
+        riwayat: arrayUnion(riwayatTarget('Dialokasikan', entri.map(([un, v]) => `${namaPegawai(un)} ${v}`).join(', ')))
+      });
+      await safeBatchCommit(batch);
+      setAlokasiForm(null);
+      if (peringatan.length) alert('Alokasi disimpan dengan catatan:\n' + peringatan.join('\n'));
+    } catch (err) {
+      if (err && err.message === 'demo-mode') return;
+      console.error(err); alert('Gagal menyimpan alokasi.');
+    }
+  };
+  // Bawa sisa target yang belum selesai ke bulan berikutnya (sebagai draf, tetap perlu persetujuan Pimpinan)
+  const bawaSisaTarget = async (t, ymTujuan) => {
+    const tim = timKerja.find(x => x.id === t.timId);
+    if (!isKetuaTim(tim)) return;
+    const sisa = Number(t.volume) - realisasiTarget(t);
+    if (sisa <= 0) return;
+    if (!window.confirm(`Bawa sisa "${t.uraian}" sebanyak ${sisa} ${t.satuan} ke ${namaBulanTahun(ymTujuan)} sebagai draf?`)) return;
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(collection(db, "target_tim")), {
+        timId: t.timId, ym: ymTujuan, uraian: t.uraian, volume: sisa, satuan: t.satuan, jenis: t.jenis || 'rutin', iku: t.iku || '',
+        keterangan: `Lanjutan dari ${namaBulanTahun(t.ym)} (sisa ${sisa} dari ${t.volume} ${t.satuan})`,
+        status: 'draf', dibuatOleh: user.name, dibuatUsername: user.username, catatanPimpinan: '', lanjutanDari: t.id,
+        createdAt: serverTimestamp(), riwayat: [riwayatTarget(`Lanjutan dari ${namaBulanTahun(t.ym)}`)]
+      });
+      batch.update(doc(db, "target_tim", t.id), { sudahDibawa: true, riwayat: arrayUnion(riwayatTarget(`Sisa ${sisa} dibawa ke ${namaBulanTahun(ymTujuan)}`)) });
+      await safeBatchCommit(batch);
+    } catch (err) { if (!(err && err.message === 'demo-mode')) alert('Gagal membawa sisa target.'); }
+  };
+
+  // --- Persetujuan Pimpinan ---
+  const periksaTargetTim = async (items, keputusan) => {
+    if (!user || user.role !== 'pimpinan') return;
+    const sasaran = keputusan === 'batal' ? items.filter(t => t.status === 'disetujui') : items.filter(t => t.status === 'diajukan');
+    if (sasaran.length === 0) return;
+    let catatan = '';
+    if (keputusan === 'dikembalikan') {
+      const c = window.prompt('Catatan untuk ketua tim (alasan dikembalikan / yang perlu diperbaiki):');
+      if (c === null) return;
+      if (!c.trim()) { alert('Catatan wajib diisi.'); return; }
+      catatan = c.trim();
+    } else if (keputusan === 'disetujui' && sasaran.length > 1) {
+      if (!window.confirm(`Setujui ${sasaran.length} target sekaligus?`)) return;
+    } else if (keputusan === 'batal') {
+      if (!window.confirm('Batalkan persetujuan dan kembalikan target ke ketua tim (status Dikembalikan)?')) return;
+      catatan = 'Persetujuan dibatalkan oleh Pimpinan';
+    }
+    const statusBaru = keputusan === 'disetujui' ? 'disetujui' : 'dikembalikan';
+    try {
+      const batch = writeBatch(db);
+      sasaran.forEach(t => batch.update(doc(db, "target_tim", t.id), {
+        status: statusBaru, catatanPimpinan: catatan, diperiksaOleh: user.name, diperiksaAt: serverTimestamp(),
+        riwayat: arrayUnion(riwayatTarget(keputusan === 'disetujui' ? 'Disetujui Pimpinan' : keputusan === 'batal' ? 'Persetujuan dibatalkan' : 'Dikembalikan Pimpinan', catatan))
+      }));
+      await safeBatchCommit(batch);
+    } catch (err) { if (!(err && err.message === 'demo-mode')) alert('Gagal menyimpan keputusan.'); }
   };
 
   const cekSiapCetakLembur = (ym, data, judul) => {
@@ -2970,6 +3213,12 @@ const exportRekapKJKTahunan = async () => {
   };
 
   // Tombol menu Lembur untuk navigasi bawah (mobile), dipakai di semua role
+  const targetMobileNavBtn = (
+    <button onClick={() => setActiveTab('target')} className={`relative flex flex-col items-center gap-1 ${activeTab === 'target' ? 'text-indigo-600' : 'text-slate-300'}`}>
+      <Target size={24}/><span className="text-[8px] font-semibold">Target</span>
+      {targetPendingCount > 0 && <span className="absolute -top-1 -right-2 bg-amber-500 text-white text-[8px] font-semibold rounded-full min-w-[16px] h-4 px-1 flex items-center justify-center">{targetPendingCount}</span>}
+    </button>
+  );
   const lemburMobileNavBtn = (
     <button onClick={() => setActiveTab('lembur')} className={`relative flex flex-col items-center gap-1 ${activeTab === 'lembur' ? 'text-indigo-600' : 'text-slate-300'}`}>
       <Clock size={24}/><span className="text-[8px] font-semibold">Lembur</span>
@@ -3029,6 +3278,11 @@ const exportRekapKJKTahunan = async () => {
               <button onClick={() => setActiveTab('laporan')} className={`w-full flex items-center gap-3 px-4 py-3 rounded-lg text-sm font-medium transition-colors ${activeTab === 'laporan' ? 'bg-indigo-50 text-indigo-700' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-700'}`}><FileText size={18}/> Entri Pekerjaan</button>
             </>
           )}
+          {/* MENU BARU (2027): TARGET KERJA TIM */}
+          <button onClick={() => setActiveTab('target')} className={`w-full flex items-center gap-3 px-4 py-3 rounded-lg text-sm font-medium transition-colors ${activeTab === 'target' ? 'bg-indigo-50 text-indigo-700' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-700'}`}>
+            <Target size={18} className="shrink-0"/> <span className="flex-1 text-left whitespace-nowrap">Target Kerja Tim</span>
+            {targetPendingCount > 0 && <span className="-ml-1 bg-amber-500 text-white text-[10px] font-semibold rounded-full min-w-[20px] px-1.5 py-0.5 text-center">{targetPendingCount}</span>}
+          </button>
           {/* MENU BARU: PERSETUJUAN LEMBUR */}
           <button onClick={() => setActiveTab('lembur')} className={`w-full flex items-center gap-3 px-4 py-3 rounded-lg text-sm font-medium transition-colors ${activeTab === 'lembur' ? 'bg-indigo-50 text-indigo-700' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-700'}`}>
             <Clock size={18} className="shrink-0"/> <span className="flex-1 text-left whitespace-nowrap">{canApproveLembur ? 'Persetujuan Lembur' : 'Pengajuan Lembur'}</span>
@@ -3082,7 +3336,7 @@ const exportRekapKJKTahunan = async () => {
             </div>
           </div>
           <div className="flex items-center gap-2 md:gap-2.5">
-             {activeTab !== 'lembur' && <button onClick={exportToExcel} className="md:hidden p-2 text-green-600 bg-white rounded-lg shadow-sm border border-slate-200"><Download size={20}/></button>}
+             {activeTab !== 'lembur' && activeTab !== 'target' && <button onClick={exportToExcel} className="md:hidden p-2 text-green-600 bg-white rounded-lg shadow-sm border border-slate-200"><Download size={20}/></button>}
              <button onClick={() => setShowPasswordModal(true)} className="md:hidden p-2 text-indigo-600 bg-white rounded-lg shadow-sm border border-slate-200"><KeyRound size={20}/></button>
              <button onClick={() => {sessionStorage.clear(); window.location.reload();}} className="md:hidden p-2 text-red-500 bg-white rounded-lg shadow-sm border border-slate-200"><LogOut size={20}/></button>
              <div className="hidden md:flex items-center gap-2.5">
@@ -3124,8 +3378,8 @@ const exportRekapKJKTahunan = async () => {
                <select className="bg-white border border-slate-200 rounded-lg px-3 py-2 text-xs font-medium text-slate-600 outline-none shadow-sm cursor-pointer" value={selectedYear} onChange={e => setSelectedYear(Number(e.target.value))}>
                  {[2024, 2025, 2026, 2027, 2028, 2029, 2030].map(y => <option key={y} value={y}>{y}</option>)}
                </select>
-               {activeTab !== 'lembur' && <button onClick={exportToExcel} className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5 shadow-sm transition-colors"><Download size={14}/> Cetak</button>}
-               {user.role !== 'admin' && activeTab !== 'agenda' && activeTab !== 'lembur' && <button onClick={() => { resetReportForm(); setShowReportModal(true); }} className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg text-xs font-medium shadow-sm flex items-center gap-1.5 transition-colors"><Plus size={14}/> Entri</button>}
+               {activeTab !== 'lembur' && activeTab !== 'target' && <button onClick={exportToExcel} className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5 shadow-sm transition-colors"><Download size={14}/> Cetak</button>}
+               {user.role !== 'admin' && activeTab !== 'agenda' && activeTab !== 'lembur' && activeTab !== 'target' && <button onClick={() => { resetReportForm(); setShowReportModal(true); }} className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg text-xs font-medium shadow-sm flex items-center gap-1.5 transition-colors"><Plus size={14}/> Entri</button>}
              </div>
           </div>
         </header>
@@ -4001,7 +4255,7 @@ const exportRekapKJKTahunan = async () => {
                                 <p className="font-semibold text-[12px] text-slate-800 tracking-tight leading-none">{r.title}</p>
                                 <button onClick={() => copyTextToClipboard(r.title, 'Uraian Kegiatan')} className="text-slate-300 hover:text-indigo-600 shrink-0" title="Salin uraian"><Copy size={12}/></button>
                               </div>
-                              <span className="text-indigo-600 text-[8px] font-semibold bg-indigo-50 px-2 py-0.5 rounded-lg">{currentNameById[r.userId] || r.userName}</span>
+                              <span className="text-indigo-600 text-[8px] font-semibold bg-indigo-50 px-2 py-0.5 rounded-lg">{currentNameById[r.userId] || r.userName}</span>{r.targetTimId && <span className="ml-1 text-[8px] font-semibold bg-sky-50 text-sky-700 px-2 py-0.5 rounded-lg">{r.jenisTarget === 'adhoc' ? 'Adhoc' : 'Target'} {r.timNama || 'Tim'}</span>}
                             </td>
                             <td className="p-4 text-center">
                                <span className={`text-[8px] font-semibold px-2 py-1 rounded-md ${r.status === 'selesai' ? 'bg-green-100 text-green-600' : 'bg-amber-100 text-amber-600'}`}>{r.status.replace('_', ' ')}</span>
@@ -4085,6 +4339,326 @@ const exportRekapKJKTahunan = async () => {
                 </div>
             </div>
           )}
+
+        {/* === MENU BARU (2027): TARGET KERJA TIM — Tahap 1: Data Tim & Target Bulanan === */}
+        {activeTab === 'target' && (() => {
+          const namaBulanT = ["Januari","Februari","Maret","April","Mei","Juni","Juli","Agustus","September","Oktober","November","Desember"];
+          const ym = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
+          const periodeLabelT = `${namaBulanT[selectedMonth - 1]} ${selectedYear}`;
+          const berlaku = ym >= TARGET_TIM_MULAI;
+          const isAdmin = user.role === 'admin', isPimpinan = user.role === 'pimpinan';
+          const gantiBulanT = (delta) => { const d = new Date(selectedYear, selectedMonth - 1 + delta, 1); setSelectedMonth(d.getMonth() + 1); setSelectedYear(d.getFullYear()); };
+          const timTampil = (isAdmin || isPimpinan) ? timAktif : [...timSayaPimpin, ...timSayaIkuti.filter(t => t.ketua !== user.username)];
+          const kandidat = users.filter(u => u.role !== 'admin' && u.status !== 'nonaktif' && u.status !== 'Nonaktif').sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+          const inputCls = "w-full p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-none focus:border-indigo-400";
+          const urutTarget = (a, b) => ((a.jenis === 'adhoc') - (b.jenis === 'adhoc')) || (((a.createdAt && a.createdAt.seconds) || 0) - ((b.createdAt && b.createdAt.seconds) || 0));
+          const semuaBulanIni = targetTim.filter(t => t.ym === ym && timTampil.some(x => x.id === t.timId));
+          return (
+            <div className="animate-in fade-in slide-in-from-bottom-4 duration-500 pb-20 max-w-5xl mx-auto">
+              {/* JUDUL & BULAN */}
+              <div className="bg-slate-900 text-white rounded-2xl p-6 md:p-8 mb-6">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-5">
+                  <div className="flex items-center gap-4">
+                    <div className="bg-indigo-500/10 p-3 rounded-xl text-indigo-300"><Target size={22}/></div>
+                    <div>
+                      <h3 className="font-semibold text-sm tracking-tight">Target Kerja Tim</h3>
+                      <p className="text-[10px] text-slate-400 mt-1 leading-relaxed">Ketua tim menyusun target bulanan (rutin &amp; tambahan/adhoc), lalu disetujui Pimpinan. Berlaku mulai Januari 2027.</p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button onClick={() => gantiBulanT(-1)} className="p-2 bg-slate-800 hover:bg-slate-700 rounded-lg"><ChevronLeft size={16}/></button>
+                    <span className="text-xs font-semibold min-w-[120px] text-center">{periodeLabelT}</span>
+                    <button onClick={() => gantiBulanT(1)} className="p-2 bg-slate-800 hover:bg-slate-700 rounded-lg"><ChevronRight size={16}/></button>
+                  </div>
+                </div>
+              </div>
+
+              {/* PILIHAN TAMPILAN */}
+              <div className="flex gap-2 mb-6 bg-white p-1.5 rounded-xl border border-slate-100 shadow-sm w-fit">
+                <button onClick={() => setTargetView('target')} className={`px-4 py-2 rounded-lg text-[11px] font-semibold ${targetView !== 'tim' ? 'bg-slate-800 text-white' : 'text-slate-500 hover:bg-slate-50'}`}>Target Bulanan</button>
+                <button onClick={() => setTargetView('tim')} className={`px-4 py-2 rounded-lg text-[11px] font-semibold ${targetView === 'tim' ? 'bg-slate-800 text-white' : 'text-slate-500 hover:bg-slate-50'}`}>Data Tim</button>
+              </div>
+
+              {targetView === 'tim' ? (
+                /* ================= DATA TIM ================= */
+                <div className="space-y-6">
+                  {isAdmin && !timForm && (
+                    <button onClick={() => setTimForm({ nama: '', ketua: '', anggota: [], ikuText: '', aktif: true })} className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2.5 rounded-lg text-xs font-semibold flex items-center gap-2"><Plus size={14}/> Tambah Tim</button>
+                  )}
+                  {isAdmin && timForm && (
+                    <div className="bg-white rounded-2xl border border-indigo-100 shadow-sm p-5 md:p-6 space-y-4">
+                      <p className="text-sm font-semibold text-slate-800">{timForm.id ? 'Ubah Tim' : 'Tambah Tim'}</p>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div>
+                          <p className="text-[10px] font-semibold text-slate-500 mb-1.5">Nama Tim</p>
+                          <input className={inputCls} value={timForm.nama} onChange={e => setTimForm({ ...timForm, nama: e.target.value })} placeholder="mis. Tim Statistik Sosial"/>
+                        </div>
+                        <div>
+                          <p className="text-[10px] font-semibold text-slate-500 mb-1.5">Ketua Tim</p>
+                          <select className={inputCls} value={timForm.ketua} onChange={e => setTimForm({ ...timForm, ketua: e.target.value, anggota: (timForm.anggota || []).filter(x => x !== e.target.value) })}>
+                            <option value="">-- Pilih ketua tim --</option>
+                            {kandidat.map(u => <option key={u.username} value={u.username}>{u.name}</option>)}
+                          </select>
+                        </div>
+                      </div>
+                      <div>
+                        <p className="text-[10px] font-semibold text-slate-500 mb-1.5">Anggota Tim ({(timForm.anggota || []).length} dipilih) — satu pegawai boleh masuk lebih dari satu tim</p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2 max-h-64 overflow-y-auto">
+                          {kandidat.filter(u => u.username !== timForm.ketua).map(u => (
+                            <label key={u.username} className="flex items-center gap-2 p-2 rounded-lg border border-slate-100 hover:bg-slate-50 cursor-pointer text-[11px] text-slate-700">
+                              <input type="checkbox" className="w-4 h-4 accent-indigo-600" checked={(timForm.anggota || []).includes(u.username)}
+                                onChange={e => setTimForm({ ...timForm, anggota: e.target.checked ? [...(timForm.anggota || []), u.username] : (timForm.anggota || []).filter(x => x !== u.username) })}/>
+                              {u.name}
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                      <div>
+                        <p className="text-[10px] font-semibold text-slate-500 mb-1.5">IKU Tim (satu per baris, opsional)</p>
+                        <textarea rows={3} className={inputCls} value={timForm.ikuText} onChange={e => setTimForm({ ...timForm, ikuText: e.target.value })} placeholder="mis. Persentase publikasi statistik yang tepat waktu"/>
+                      </div>
+                      {timForm.id && (
+                        <label className="flex items-center gap-2 text-[11px] text-slate-600"><input type="checkbox" className="w-4 h-4 accent-indigo-600" checked={timForm.aktif !== false} onChange={e => setTimForm({ ...timForm, aktif: e.target.checked })}/> Tim aktif</label>
+                      )}
+                      <div className="flex gap-2">
+                        <button onClick={simpanTim} className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded-lg text-[11px] font-semibold flex items-center gap-1.5"><CheckCircle2 size={13}/> Simpan Tim</button>
+                        <button onClick={() => setTimForm(null)} className="bg-white border border-slate-200 text-slate-500 px-4 py-2 rounded-lg text-[11px] font-semibold">Batal</button>
+                      </div>
+                    </div>
+                  )}
+                  {(isAdmin ? [...timKerja].sort((a, b) => ((a.aktif === false) - (b.aktif === false)) || (a.nama || '').localeCompare(b.nama || '')) : timAktif).length === 0 ? (
+                    <div className="bg-white rounded-2xl border border-dashed border-slate-200 p-10 text-center">
+                      <p className="text-[11px] font-semibold text-slate-400">{isAdmin ? 'Belum ada tim. Klik "Tambah Tim" untuk membuat tim pertama.' : 'Belum ada data tim. Hubungi Admin.'}</p>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {(isAdmin ? [...timKerja].sort((a, b) => ((a.aktif === false) - (b.aktif === false)) || (a.nama || '').localeCompare(b.nama || '')) : timAktif).map(t => (
+                        <div key={t.id} className={`bg-white rounded-2xl border shadow-sm p-5 ${t.aktif === false ? 'border-slate-200 opacity-60' : 'border-slate-100'}`}>
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold text-slate-800 flex items-center gap-2"><Network size={15} className="text-indigo-500 shrink-0"/> {t.nama}{t.aktif === false && <span className="text-[8px] font-semibold bg-slate-200 text-slate-600 px-2 py-0.5 rounded">Nonaktif</span>}</p>
+                              <p className="text-[10px] text-slate-500 mt-1">Ketua: <span className="font-semibold text-slate-700">{namaPegawai(t.ketua)}</span></p>
+                            </div>
+                            {isAdmin && (
+                              <div className="flex gap-1.5 shrink-0">
+                                <button onClick={() => setTimForm({ id: t.id, nama: t.nama || '', ketua: t.ketua || '', anggota: t.anggota || [], ikuText: (t.iku || []).join('\n'), aktif: t.aktif !== false })} className="p-2 bg-indigo-50 text-indigo-600 rounded-lg hover:bg-indigo-100"><Edit3 size={13}/></button>
+                                <button onClick={() => hapusTim(t)} className="p-2 bg-red-50 text-red-500 rounded-lg hover:bg-red-100"><Trash2 size={13}/></button>
+                              </div>
+                            )}
+                          </div>
+                          <p className="text-[9px] font-semibold text-slate-400 mt-4 mb-1.5">Anggota ({(t.anggota || []).length})</p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {(t.anggota || []).length === 0 ? <span className="text-[10px] text-slate-400">Belum ada anggota</span> : (t.anggota || []).map(un => <span key={un} className="text-[10px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full">{namaPegawai(un)}</span>)}
+                          </div>
+                          {(t.iku || []).length > 0 && (
+                            <>
+                              <p className="text-[9px] font-semibold text-slate-400 mt-4 mb-1.5">IKU Tim</p>
+                              <ul className="space-y-1">{t.iku.map((k, i) => <li key={i} className="text-[10px] text-slate-600">&bull; {k}</li>)}</ul>
+                            </>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                /* ================= TARGET BULANAN ================= */
+                <div className="space-y-6">
+                  {!berlaku && (
+                    <div className="bg-amber-50 border border-amber-200 rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-3">
+                      <p className="text-[11px] text-amber-800 font-semibold leading-relaxed">Target Kerja Tim berlaku mulai Januari 2027. Periode {periodeLabelT} tetap memakai alur lama (Entri Pekerjaan seperti biasa).</p>
+                      <button onClick={() => { setSelectedYear(2027); setSelectedMonth(1); }} className="shrink-0 bg-amber-600 hover:bg-amber-700 text-white px-4 py-2 rounded-lg text-[11px] font-semibold">Buka Januari 2027</button>
+                    </div>
+                  )}
+                  {berlaku && isPimpinan && (
+                    <div className="flex flex-wrap gap-2">
+                      {['diajukan', 'disetujui', 'dikembalikan', 'draf'].map(st => (
+                        <span key={st} className={`text-[10px] font-semibold px-3 py-1.5 rounded-lg ${STATUS_TARGET[st].cls}`}>{STATUS_TARGET[st].label}: {semuaBulanIni.filter(t => t.status === st).length}</span>
+                      ))}
+                    </div>
+                  )}
+                  {berlaku && timTampil.length === 0 && (
+                    <div className="bg-white rounded-2xl border border-dashed border-slate-200 p-10 text-center">
+                      <p className="text-[11px] font-semibold text-slate-400">{isAdmin ? 'Belum ada tim. Buat tim di tab "Data Tim".' : 'Anda belum tergabung di tim mana pun. Hubungi Admin.'}</p>
+                    </div>
+                  )}
+                  {berlaku && timTampil.map(tim => {
+                    const saya = isKetuaTim(tim);
+                    const semua = targetTim.filter(t => t.timId === tim.id && t.ym === ym).sort(urutTarget);
+                    const items = (saya || isAdmin || isPimpinan) ? semua : semua.filter(t => t.status === 'disetujui');
+                    const bisaAjukan = semua.filter(t => ['draf', 'dikembalikan'].includes(t.status));
+                    const menunggu = semua.filter(t => t.status === 'diajukan');
+                    const formDiSini = targetForm && targetForm.timId === tim.id;
+                    return (
+                      <div key={tim.id} className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
+                        <div className="px-5 md:px-6 py-4 bg-slate-50 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-3">
+                          <div>
+                            <p className="text-xs font-semibold text-slate-800 flex items-center gap-2"><Network size={14} className="text-indigo-500"/> {tim.nama} {saya && <span className="text-[8px] font-semibold bg-indigo-600 text-white px-2 py-0.5 rounded">Tim Anda</span>}</p>
+                            <p className="text-[9px] text-slate-400 mt-0.5">Ketua: {namaPegawai(tim.ketua)} &middot; {(tim.anggota || []).length} anggota &middot; {semua.filter(t => t.status === 'disetujui').length} dari {semua.length} target disetujui</p>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {saya && (
+                              <>
+                                <button onClick={() => setTargetForm({ timId: tim.id, ym, uraian: '', volume: '', satuan: '', jenis: 'rutin', iku: '', keterangan: '' })} className="bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-50 px-3 py-2 rounded-lg text-[10px] font-semibold flex items-center gap-1"><Plus size={12}/> Target Rutin</button>
+                                <button onClick={() => setTargetForm({ timId: tim.id, ym, uraian: '', volume: '', satuan: '', jenis: 'adhoc', iku: '', keterangan: '' })} className="bg-white border border-purple-200 text-purple-700 hover:bg-purple-50 px-3 py-2 rounded-lg text-[10px] font-semibold flex items-center gap-1"><Plus size={12}/> Pekerjaan Adhoc</button>
+                                <button onClick={() => salinTargetRutinBulanLalu(tim, ym)} className="bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 px-3 py-2 rounded-lg text-[10px] font-semibold flex items-center gap-1"><Copy size={12}/> Salin Rutin Bulan Lalu</button>
+                                {bisaAjukan.length > 0 && <button onClick={() => ajukanTargetTim(bisaAjukan)} className="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-2 rounded-lg text-[10px] font-semibold flex items-center gap-1"><Send size={12}/> Ajukan ke Pimpinan ({bisaAjukan.length})</button>}
+                              </>
+                            )}
+                            {isPimpinan && menunggu.length > 1 && <button onClick={() => periksaTargetTim(menunggu, 'disetujui')} className="bg-green-600 hover:bg-green-700 text-white px-3 py-2 rounded-lg text-[10px] font-semibold flex items-center gap-1"><CheckCircle2 size={12}/> Setujui Semua ({menunggu.length})</button>}
+                          </div>
+                        </div>
+
+                        {formDiSini && (
+                          <div className="px-5 md:px-6 py-5 border-b border-slate-100 bg-indigo-50/40 space-y-3">
+                            <p className="text-[11px] font-semibold text-slate-700">{targetForm.id ? 'Ubah target' : targetForm.jenis === 'adhoc' ? 'Tambah pekerjaan tambahan/adhoc' : 'Tambah target rutin'} &mdash; {periodeLabelT}</p>
+                            <textarea rows={2} className={inputCls} placeholder="Uraian kegiatan / output" value={targetForm.uraian} onChange={e => setTargetForm({ ...targetForm, uraian: e.target.value })}/>
+                            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                              <input type="number" min="0" className={inputCls} placeholder="Volume" value={targetForm.volume} onChange={e => setTargetForm({ ...targetForm, volume: e.target.value })}/>
+                              <input className={inputCls} placeholder="Satuan (mis. Dokumen)" value={targetForm.satuan} onChange={e => setTargetForm({ ...targetForm, satuan: e.target.value })}/>
+                              <select className={inputCls} value={targetForm.jenis} onChange={e => setTargetForm({ ...targetForm, jenis: e.target.value })}>
+                                <option value="rutin">Rutin</option>
+                                <option value="adhoc">Tambahan / Adhoc</option>
+                              </select>
+                              <select className={inputCls} value={targetForm.iku} onChange={e => setTargetForm({ ...targetForm, iku: e.target.value })}>
+                                <option value="">-- IKU (opsional) --</option>
+                                {(tim.iku || []).map((k, i) => <option key={i} value={k}>{k}</option>)}
+                              </select>
+                            </div>
+                            <input className={inputCls} placeholder="Keterangan (opsional)" value={targetForm.keterangan} onChange={e => setTargetForm({ ...targetForm, keterangan: e.target.value })}/>
+                            <div className="flex gap-2">
+                              <button onClick={simpanTargetTim} className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded-lg text-[11px] font-semibold flex items-center gap-1.5"><CheckCircle2 size={13}/> Simpan sebagai Draf</button>
+                              <button onClick={() => setTargetForm(null)} className="bg-white border border-slate-200 text-slate-500 px-4 py-2 rounded-lg text-[11px] font-semibold">Batal</button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* TAHAP 2: SISA TARGET BULAN LALU (carry over) */}
+                        {saya && ym > TARGET_TIM_MULAI && (() => {
+                          const sisaLalu = targetTim.filter(x => x.timId === tim.id && x.ym === ymSebelumnya(ym) && x.status === 'disetujui' && !x.sudahDibawa && Number(x.volume) - realisasiTarget(x) > 0);
+                          if (sisaLalu.length === 0) return null;
+                          return (
+                            <div className="px-5 md:px-6 py-4 border-b border-amber-100 bg-amber-50/60">
+                              <p className="text-[10px] font-semibold text-amber-800 mb-2">Target {namaBulanTahun(ymSebelumnya(ym))} yang belum selesai:</p>
+                              <div className="space-y-1.5">
+                                {sisaLalu.map(x => (
+                                  <div key={x.id} className="flex flex-wrap items-center justify-between gap-2">
+                                    <p className="text-[11px] text-slate-700">{x.uraian} <span className="text-slate-500">&middot; realisasi {realisasiTarget(x)} dari {x.volume} {x.satuan} (sisa <span className="font-semibold">{Number(x.volume) - realisasiTarget(x)}</span>)</span></p>
+                                    <button onClick={() => bawaSisaTarget(x, ym)} className="bg-amber-600 hover:bg-amber-700 text-white px-3 py-1.5 rounded-lg text-[10px] font-semibold">Bawa ke bulan ini</button>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })()}
+
+                        {items.length === 0 ? (
+                          <p className="px-6 py-8 text-center text-[11px] text-slate-400">{saya ? 'Belum ada target bulan ini. Tambahkan target rutin, salin dari bulan lalu, atau tambahkan pekerjaan adhoc.' : (isAdmin || isPimpinan) ? 'Ketua tim belum menyusun target bulan ini.' : 'Belum ada target tim yang disetujui bulan ini.'}</p>
+                        ) : (
+                          <div className="divide-y divide-slate-100">
+                            {items.map((t, i) => (
+                              <div key={t.id} className="px-5 md:px-6 py-4 flex flex-col md:flex-row md:items-start gap-3">
+                                <span className="text-[10px] font-semibold text-slate-400 w-5 shrink-0 md:pt-0.5">{i + 1}.</span>
+                                <div className="flex-1 min-w-0">
+                                  <p className="text-xs text-slate-800 font-medium leading-relaxed break-words">{t.uraian}</p>
+                                  {t.keterangan && <p className="text-[10px] text-slate-500 mt-0.5">{t.keterangan}</p>}
+                                  <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                                    <span className="text-[10px] font-semibold text-slate-700 bg-slate-100 px-2 py-0.5 rounded">{t.volume} {t.satuan}</span>
+                                    <span className={`text-[8px] font-semibold px-2 py-0.5 rounded ${t.jenis === 'adhoc' ? 'bg-purple-100 text-purple-700' : 'bg-sky-100 text-sky-700'}`}>{t.jenis === 'adhoc' ? 'Adhoc' : 'Rutin'}</span>
+                                    <span className={`text-[8px] font-semibold px-2 py-0.5 rounded ${(STATUS_TARGET[t.status] || STATUS_TARGET.draf).cls}`}>{(STATUS_TARGET[t.status] || STATUS_TARGET.draf).label}</span>
+                                    {t.iku && <span className="text-[9px] text-slate-500 bg-slate-50 px-2 py-0.5 rounded">IKU: {t.iku}</span>}
+                                  </div>
+                                  {t.status === 'dikembalikan' && t.catatanPimpinan && <p className="text-[10px] text-red-600 mt-1.5">Catatan Pimpinan: {t.catatanPimpinan}</p>}
+                                  {/* TAHAP 2: ALOKASI & REALISASI */}
+                                  {t.status === 'disetujui' && (() => {
+                                    const alok = t.alokasi || {};
+                                    const totalAlok = Object.values(alok).reduce((n, v) => n + (Number(v) || 0), 0);
+                                    const real = realisasiTarget(t);
+                                    const persen = Number(t.volume) > 0 ? Math.round(real / Number(t.volume) * 100) : 0;
+                                    const formIni = alokasiForm && alokasiForm.targetId === t.id;
+                                    const calon = [tim.ketua, ...(tim.anggota || [])].filter((v, idx, arr) => v && arr.indexOf(v) === idx);
+                                    const totalForm = formIni ? Object.values(alokasiForm.nilai || {}).reduce((n, v) => n + (Number(v) || 0), 0) : 0;
+                                    return (
+                                      <div className="mt-2.5 space-y-2">
+                                        <div className="flex items-center gap-2">
+                                          <div className="flex-1 max-w-[220px] h-1.5 bg-slate-100 rounded-full overflow-hidden"><div className={`h-full ${persen >= 100 ? 'bg-green-500' : 'bg-indigo-500'}`} style={{ width: `${Math.min(100, persen)}%` }}></div></div>
+                                          <span className="text-[10px] text-slate-600">Realisasi <span className="font-semibold">{real}</span> / {t.volume} {t.satuan} ({persen}%)</span>
+                                          {t.sudahDibawa && <span className="text-[8px] font-semibold bg-amber-100 text-amber-700 px-2 py-0.5 rounded">Sisa dibawa ke bulan berikutnya</span>}
+                                        </div>
+                                        {totalAlok === 0 ? (
+                                          <p className="text-[10px] font-semibold text-red-600">Belum dialokasikan ke anggota</p>
+                                        ) : (
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            {Object.entries(alok).map(([un, v]) => {
+                                              const r = laporanDariTarget(t).find(x => x.userId === un);
+                                              return <span key={un} className="text-[10px] bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded-full">{namaPegawai(un)}: {r ? `${Number(r.realisasi) || 0}/` : ''}{v}</span>;
+                                            })}
+                                            {totalAlok !== Number(t.volume) && <span className="text-[9px] font-semibold text-amber-700">(teralokasi {totalAlok} dari {t.volume})</span>}
+                                          </div>
+                                        )}
+                                        {saya && !formIni && (
+                                          <button onClick={() => setAlokasiForm({ targetId: t.id, nilai: { ...alok } })} className="text-[10px] font-semibold text-indigo-600 underline">{totalAlok === 0 ? 'Alokasikan ke anggota' : 'Ubah alokasi'}</button>
+                                        )}
+                                        {formIni && (
+                                          <div className="mt-1 p-3 bg-indigo-50/50 border border-indigo-100 rounded-xl space-y-2 max-w-md">
+                                            {calon.map(un => (
+                                              <div key={un} className="flex items-center justify-between gap-3">
+                                                <span className="text-[11px] text-slate-700">{namaPegawai(un)}{un === tim.ketua ? ' (ketua)' : ''}</span>
+                                                <input type="number" min="0" className="w-24 p-1.5 bg-white border border-slate-200 rounded-lg text-xs text-center outline-none focus:border-indigo-400" placeholder="0"
+                                                  value={(alokasiForm.nilai || {})[un] || ''} onChange={e => setAlokasiForm({ ...alokasiForm, nilai: { ...(alokasiForm.nilai || {}), [un]: e.target.value } })}/>
+                                              </div>
+                                            ))}
+                                            <p className={`text-[10px] font-semibold ${totalForm === Number(t.volume) ? 'text-green-700' : 'text-amber-700'}`}>Total: {totalForm} dari {t.volume} {t.satuan}{totalForm === Number(t.volume) ? ' \u2713' : totalForm < Number(t.volume) ? ` (kurang ${Number(t.volume) - totalForm})` : ` (lebih ${totalForm - Number(t.volume)})`}</p>
+                                            <div className="flex gap-2">
+                                              <button onClick={simpanAlokasi} className="bg-green-600 hover:bg-green-700 text-white px-3 py-1.5 rounded-lg text-[10px] font-semibold">Simpan Alokasi</button>
+                                              <button onClick={() => setAlokasiForm(null)} className="bg-white border border-slate-200 text-slate-500 px-3 py-1.5 rounded-lg text-[10px] font-semibold">Batal</button>
+                                            </div>
+                                            <p className="text-[9px] text-slate-500 leading-snug">Setelah disimpan, pekerjaan ini otomatis muncul di Entri Pekerjaan masing-masing anggota.</p>
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })()}
+                                  {(t.riwayat || []).length > 0 && (saya || isAdmin || isPimpinan) && (
+                                    <details className="mt-1.5">
+                                      <summary className="text-[9px] font-semibold text-indigo-600 cursor-pointer">Riwayat ({t.riwayat.length})</summary>
+                                      <ul className="mt-1 border-l-2 border-indigo-100 pl-3 space-y-0.5">
+                                        {[...t.riwayat].sort((a, b) => (a.waktu || '').localeCompare(b.waktu || '')).map((r, k) => (
+                                          <li key={k} className="text-[9px] text-slate-500">{new Date(r.waktu).toLocaleString('id-ID', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })} &middot; {r.aksi}{r.oleh ? ` oleh ${r.oleh}` : ''}{r.catatan ? ` (${r.catatan})` : ''}</li>
+                                        ))}
+                                      </ul>
+                                    </details>
+                                  )}
+                                </div>
+                                <div className="flex gap-2 shrink-0">
+                                  {saya && ['draf', 'dikembalikan'].includes(t.status) && (
+                                    <>
+                                      <button onClick={() => setTargetForm({ id: t.id, timId: tim.id, ym, uraian: t.uraian, volume: t.volume, satuan: t.satuan, jenis: t.jenis || 'rutin', iku: t.iku || '', keterangan: t.keterangan || '' })} className="p-2 bg-indigo-50 text-indigo-600 rounded-lg hover:bg-indigo-100"><Edit3 size={13}/></button>
+                                      <button onClick={() => hapusTargetTim(t)} className="p-2 bg-red-50 text-red-500 rounded-lg hover:bg-red-100"><Trash2 size={13}/></button>
+                                    </>
+                                  )}
+                                  {isPimpinan && t.status === 'diajukan' && (
+                                    <>
+                                      <button onClick={() => periksaTargetTim([t], 'disetujui')} className="bg-green-600 hover:bg-green-700 text-white px-3 py-2 rounded-lg text-[10px] font-semibold flex items-center gap-1"><CheckCircle2 size={12}/> Setujui</button>
+                                      <button onClick={() => periksaTargetTim([t], 'dikembalikan')} className="bg-white border border-red-200 text-red-600 hover:bg-red-50 px-3 py-2 rounded-lg text-[10px] font-semibold flex items-center gap-1"><RotateCcw size={12}/> Kembalikan</button>
+                                    </>
+                                  )}
+                                  {isPimpinan && t.status === 'disetujui' && (
+                                    <button onClick={() => periksaTargetTim([t], 'batal')} className="bg-white border border-slate-200 text-slate-500 hover:bg-slate-50 px-3 py-2 rounded-lg text-[9px] font-semibold flex items-center gap-1"><RotateCcw size={11}/> Batalkan</button>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* === MENU BARU: PERSETUJUAN / PENGAJUAN LEMBUR === */}
         {activeTab === 'lembur' && (() => {
@@ -5243,7 +5817,7 @@ const exportRekapKJKTahunan = async () => {
                                 <p className="font-semibold text-[12px] text-slate-800 tracking-tight leading-none">{r.title}</p>
                                 <button onClick={() => copyTextToClipboard(r.title, 'Uraian Kegiatan')} className="text-slate-300 hover:text-indigo-600 shrink-0" title="Salin uraian"><Copy size={12}/></button>
                               </div>
-                              <span className="text-indigo-600 text-[8px] font-semibold bg-indigo-50 px-2 py-0.5 rounded-lg">{currentNameById[r.userId] || r.userName}</span>
+                              <span className="text-indigo-600 text-[8px] font-semibold bg-indigo-50 px-2 py-0.5 rounded-lg">{currentNameById[r.userId] || r.userName}</span>{r.targetTimId && <span className="ml-1 text-[8px] font-semibold bg-sky-50 text-sky-700 px-2 py-0.5 rounded-lg">{r.jenisTarget === 'adhoc' ? 'Adhoc' : 'Target'} {r.timNama || 'Tim'}</span>}
                             </td>
                         <td className="p-4 text-center font-bold text-slate-500 text-[10px]">{r.satuan || '-'}</td>
                         <td className="p-4 text-center font-semibold">{r.realisasi} / {r.target}</td>
@@ -5254,10 +5828,10 @@ const exportRekapKJKTahunan = async () => {
                           <div className="flex justify-center gap-1">
                             {/* MODIFIKASI: Pimpinan bisa edit isian pegawai */}
                             {(activeTab === 'laporan' && r.status === 'pending') || (activeTab === 'penilaian' && user.role === 'pimpinan') ? (
-                              <button onClick={() => { setIsEditing(true); setCurrentReportId(r.id); setNewReport({title: r.title, target: r.target, realisasi: r.realisasi, satuan: r.satuan, keterangan: r.keterangan || ''}); setShowReportModal(true); }} className="p-2 bg-indigo-50 text-indigo-600 rounded-xl"><Edit3 size={14}/></button>
+                              <button onClick={() => { setIsEditing(true); setCurrentReportId(r.id); setNewReport({title: r.title, target: r.target, realisasi: r.realisasi, satuan: r.satuan, keterangan: r.keterangan || '', ...(r.targetTimId ? { targetTimId: r.targetTimId } : {})}); setShowReportModal(true); }} className="p-2 bg-indigo-50 text-indigo-600 rounded-xl"><Edit3 size={14}/></button>
                             ) : null}
 
-                            {activeTab === 'laporan' && r.status === 'pending' && (
+                            {activeTab === 'laporan' && r.status === 'pending' && !r.targetTimId && (
                                 <button onClick={async () => {
                                   if (window.confirm("Hapus laporan ini?")) {
   if (r.originalAgendaId) {
@@ -5347,10 +5921,10 @@ const exportRekapKJKTahunan = async () => {
                         <span className="text-[10px] font-semibold text-indigo-600">#{idx + 1} - {r.satuan}</span>
                         <div className="flex gap-2">
                           {(activeTab === 'laporan' && r.status === 'pending') || (activeTab === 'penilaian' && user.role === 'pimpinan') ? (
-                              <button onClick={() => { setIsEditing(true); setCurrentReportId(r.id); setNewReport({title: r.title, target: r.target, realisasi: r.realisasi, satuan: r.satuan, keterangan: r.keterangan || ''}); setShowReportModal(true); }} className="text-indigo-400"><Edit3 size={18}/></button>
+                              <button onClick={() => { setIsEditing(true); setCurrentReportId(r.id); setNewReport({title: r.title, target: r.target, realisasi: r.realisasi, satuan: r.satuan, keterangan: r.keterangan || '', ...(r.targetTimId ? { targetTimId: r.targetTimId } : {})}); setShowReportModal(true); }} className="text-indigo-400"><Edit3 size={18}/></button>
                           ) : null}
 
-                          {activeTab === 'laporan' && r.status === 'pending' && (
+                          {activeTab === 'laporan' && r.status === 'pending' && !r.targetTimId && (
                               <button onClick={async () => {
                                 if (window.confirm("Hapus laporan ini?")) {
   if (r.originalAgendaId) {
@@ -5412,6 +5986,7 @@ const exportRekapKJKTahunan = async () => {
             <>
               <button onClick={() => setActiveTab('agenda')} className={`flex flex-col items-center gap-1 ${activeTab === 'agenda' ? 'text-indigo-600' : 'text-slate-300'}`}><CalendarIcon size={24}/><span className="text-[8px] font-semibold">Agenda</span></button>
               <button onClick={() => setActiveTab('penilaian')} className={`flex flex-col items-center gap-1 ${activeTab === 'penilaian' ? 'text-indigo-600' : 'text-slate-300'}`}><ClipboardCheck size={24}/><span className="text-[8px] font-semibold">Nilai</span></button>
+              {targetMobileNavBtn}
               {lemburMobileNavBtn}
               <button onClick={() => setActiveTab('kob')} className={`flex flex-col items-center gap-1 ${activeTab === 'kob' ? 'text-indigo-600' : 'text-slate-300'}`}><BarChart3 size={24}/><span className="text-[8px] font-semibold">KOB</span></button>
               <button onClick={() => setActiveTab('prima')} className={`flex flex-col items-center gap-1 ${activeTab === 'prima' ? 'text-indigo-600' : 'text-slate-300'}`}><Award size={24}/><span className="text-[8px] font-semibold">prima</span></button>
@@ -5420,6 +5995,7 @@ const exportRekapKJKTahunan = async () => {
             <>
               <button onClick={() => setActiveTab('agenda')} className={`flex flex-col items-center gap-1 ${activeTab === 'agenda' ? 'text-indigo-600' : 'text-slate-300'}`}><CalendarIcon size={24}/><span className="text-[8px] font-semibold">Agenda</span></button>
               <button onClick={() => setActiveTab('laporan')} className={`flex flex-col items-center gap-1 ${activeTab === 'laporan' ? 'text-indigo-600' : 'text-slate-300'}`}><FileText size={24}/><span className="text-[8px] font-semibold">Entri</span></button>
+              {targetMobileNavBtn}
               {lemburMobileNavBtn}
               {user.role === 'ketua' && <button onClick={() => setActiveTab('penilaian')} className={`flex flex-col items-center gap-1 ${activeTab === 'penilaian' ? 'text-indigo-600' : 'text-slate-300'}`}><ClipboardCheck size={24}/><span className="text-[8px] font-semibold">Nilai</span></button>}
               {user.role === 'ketua' && <button onClick={() => setActiveTab('kob')} className={`flex flex-col items-center gap-1 ${activeTab === 'kob' ? 'text-indigo-600' : 'text-slate-300'}`}><BarChart3 size={24}/><span className="text-[8px] font-semibold">KOB</span></button>}
@@ -5819,7 +6395,19 @@ const exportRekapKJKTahunan = async () => {
         </div>
       )}
 
-      {showReportModal && (
+      {/* TAHAP 2 (2027): entri pekerjaan baru wajib dari alokasi Target Tim */}
+      {showReportModal && !isEditing && `${selectedYear}-${String(selectedMonth).padStart(2, '0')}` >= TARGET_TIM_MULAI && (
+        <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-xl flex items-center justify-center p-4 z-[120] font-sans text-center">
+          <div className="bg-white w-full max-w-md rounded-xl p-8 shadow-md relative">
+            <button type="button" onClick={() => { resetReportForm(); setShowReportModal(false); }} className="absolute top-5 right-5 p-2 bg-slate-50 rounded-full text-slate-400"><X size={18}/></button>
+            <div className="mx-auto w-12 h-12 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center mb-4"><Target size={22}/></div>
+            <h3 className="text-base font-semibold text-slate-800">Pekerjaan berasal dari Target Tim</h3>
+            <p className="text-[11px] text-slate-500 mt-2 leading-relaxed">Mulai Januari 2027, pekerjaan tidak lagi dientri manual. Pekerjaan otomatis muncul di Entri Pekerjaan setelah Ketua Tim mengalokasikan target tim yang sudah disetujui Pimpinan. Anda cukup mengisi realisasinya.</p>
+            <button type="button" onClick={() => { resetReportForm(); setShowReportModal(false); setActiveTab('target'); }} className="mt-6 w-full bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-3 rounded-xl text-xs">Buka Target Kerja Tim</button>
+          </div>
+        </div>
+      )}
+      {showReportModal && (isEditing || `${selectedYear}-${String(selectedMonth).padStart(2, '0')}` < TARGET_TIM_MULAI) && (
         <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-xl flex items-center justify-center p-4 z-[120] font-sans text-center">
           <form onSubmit={handleSubmitReport} className="bg-white w-full max-w-2xl rounded-xl p-8 md:p-12 shadow-md relative max-h-[90vh] overflow-y-auto">
             <button type="button" onClick={() => { resetReportForm(); setShowReportModal(false); }} className="absolute top-6 right-6 p-3 bg-slate-50 rounded-full text-slate-400"><X size={20}/></button>
@@ -5841,11 +6429,12 @@ const exportRekapKJKTahunan = async () => {
               </button>
             )}
 
+            {newReport.targetTimId && <p className="mb-4 text-[10px] font-semibold text-sky-700 bg-sky-50 rounded-xl py-2 px-3">Pekerjaan dari Target Tim: uraian, target &amp; satuan mengikuti alokasi Ketua Tim. Isi realisasi dan keterangan.</p>}
             <div className="space-y-4 text-center">
                {activeTab === 'penilaian' && !isEditing && ( <select required className="w-full p-4 bg-slate-50 rounded-2xl outline-none font-semibold text-indigo-600 border border-slate-100 text-center" value={newReport.targetUser} onChange={e => setNewReport({...newReport, targetUser: e.target.value})}> <option value="">-- Pilih Nama Pegawai --</option> {users.filter(u => !['admin', 'pimpinan'].includes(u.role) && u.status !== 'nonaktif' && u.status !== 'Nonaktif').map(u => <option key={u.firestoreId} value={u.name}>{u.name}</option>)} </select> )}
-               <textarea required placeholder="Uraian Pekerjaan" className="w-full p-4 bg-slate-50 rounded-2xl outline-none font-semibold text-slate-800 border border-slate-100 text-center h-32 resize-none" value={newReport.title} onChange={e => setNewReport({...newReport, title: e.target.value})} />
-               <div className="grid grid-cols-2 gap-4 text-center"> <input required type="number" placeholder="Target" className="w-full p-4 bg-slate-50 rounded-2xl outline-none font-semibold text-slate-800 border border-slate-100 text-center" value={newReport.target} onChange={e => setNewReport({...newReport, target: e.target.value})} /> <input required type="number" placeholder="Realisasi" className="w-full p-4 bg-slate-50 rounded-2xl outline-none font-semibold text-slate-800 border border-slate-100 text-center" value={newReport.realisasi} onChange={e => setNewReport({...newReport, realisasi: e.target.value})} /> </div>
-               <input list="satuan-list" className="w-full p-4 bg-slate-50 rounded-2xl outline-none font-semibold text-slate-800 border border-slate-100 text-center" placeholder="Satuan" value={newReport.satuan} onChange={e => setNewReport({...newReport, satuan: e.target.value})} />
+               <textarea required placeholder="Uraian Pekerjaan" className="w-full p-4 bg-slate-50 rounded-2xl outline-none font-semibold text-slate-800 border border-slate-100 text-center h-32 resize-none" readOnly={!!newReport.targetTimId} value={newReport.title} onChange={e => setNewReport({...newReport, title: e.target.value})} />
+               <div className="grid grid-cols-2 gap-4 text-center"> <input required type="number" placeholder="Target" readOnly={!!newReport.targetTimId} className="w-full p-4 bg-slate-50 rounded-2xl outline-none font-semibold text-slate-800 border border-slate-100 text-center" value={newReport.target} onChange={e => setNewReport({...newReport, target: e.target.value})} /> <input required type="number" placeholder="Realisasi" className="w-full p-4 bg-slate-50 rounded-2xl outline-none font-semibold text-slate-800 border border-slate-100 text-center" value={newReport.realisasi} onChange={e => setNewReport({...newReport, realisasi: e.target.value})} /> </div>
+               <input list="satuan-list" className="w-full p-4 bg-slate-50 rounded-2xl outline-none font-semibold text-slate-800 border border-slate-100 text-center" placeholder="Satuan" readOnly={!!newReport.targetTimId} value={newReport.satuan} onChange={e => setNewReport({...newReport, satuan: e.target.value})} />
                <datalist id="satuan-list"><option value="Dokumen"/><option value="Kegiatan"/><option value="Laporan"/><option value="Paket"/></datalist>
                <textarea className="w-full p-4 bg-slate-50 rounded-2xl outline-none font-bold h-24 resize-none text-slate-600 border border-slate-100 text-center" placeholder="Keterangan..." value={newReport.keterangan} onChange={e => setNewReport({...newReport, keterangan: e.target.value})} />
             </div>
