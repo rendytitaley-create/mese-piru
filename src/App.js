@@ -4,7 +4,7 @@ import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, onAuthStateChanged, setPersistence, browserSessionPersistence } from 'firebase/auth';
 import { 
   getFirestore, collection, addDoc, updateDoc, doc, onSnapshot, 
-  serverTimestamp, query, orderBy, deleteDoc, enableIndexedDbPersistence, writeBatch, setDoc, where, arrayUnion
+  serverTimestamp, query, orderBy, deleteDoc, enableIndexedDbPersistence, writeBatch, setDoc, where, arrayUnion, getDocs
 } from 'firebase/firestore';
 import { 
   ShieldCheck, Loader2, Plus, X, BarChart3, FileText, 
@@ -316,6 +316,7 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
   const [migrasiLemburSelesai, setMigrasiLemburSelesai] = useState(false);
   // === BARU: UNGGAH PDF PRESENSI & TANGGAL MERAH ===
   const [tarifDraft, setTarifDraft] = useState(null); // null = tidak sedang mengubah tarif uang lembur
+  const [backupProses, setBackupProses] = useState(''); // pesan progres backup ('' = tidak sedang backup)
   const [lemburPengaturan, setLemburPengaturan] = useState({}); // { tanggal_merah: { daftar: {YYYY-MM-DD: ket} }, nip_map: { map: {nip: username} } }
   const [presensiUploadHasil, setPresensiUploadHasil] = useState([]); // hasil baca PDF sebelum disimpan
   const [presensiUploadProses, setPresensiUploadProses] = useState(false);
@@ -1006,6 +1007,112 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
       });
     return tugas.join('\n');
   };
+  // === BARU: BACKUP SELURUH DATA (khusus Admin, HANYA MEMBACA — tidak mengubah/menghapus data) ===
+  // Menghasilkan 2 file: (1) Excel yang mudah dibaca (1 sheet per jenis data), (2) JSON cadangan lengkap untuk pemulihan.
+  const KOLEKSI_BACKUP = [
+    { nama: 'users', ket: 'Data pegawai' },
+    { nama: 'reports', ket: 'Entri pekerjaan & penilaian' },
+    { nama: 'agendas', ket: 'Agenda kerja (termasuk pengajuan & persetujuan lembur)' },
+    { nama: 'kjk', ket: 'Data KJK' },
+    { nama: 'kob', ket: 'Kinerja Organisasi Bulanan' },
+    { nama: 'bakira', ket: 'Kehadiran BAKIRA' },
+    { nama: 'peer_reviews', ket: 'Penilaian rekan (Nilai 360)' },
+    { nama: 'winners', ket: 'Juara Pegawai Prima' },
+    { nama: 'publish_status', ket: 'Status publikasi nilai' },
+    { nama: 'settings', ket: 'Pengaturan aplikasi' },
+    { nama: 'lembur_akses', ket: 'Buka/tutup akses entri lembur' },
+    { nama: 'lembur_presensi', ket: 'Jam presensi lembur' },
+    { nama: 'lembur_pengaturan', ket: 'Tanggal merah, tarif uang lembur, pemetaan NIP' }
+  ];
+  // Ubah nilai Firestore menjadi bentuk yang bisa disimpan di JSON (Timestamp -> penanda + waktu ISO)
+  const keNilaiBackup = (v) => {
+    if (v === null || v === undefined) return v;
+    if (typeof v === 'object' && typeof v.toDate === 'function') {
+      try { return { __tipe: 'timestamp', iso: v.toDate().toISOString() }; } catch (e) { return null; }
+    }
+    if (Array.isArray(v)) return v.map(keNilaiBackup);
+    if (typeof v === 'object') { const o = {}; Object.keys(v).forEach(k => { o[k] = keNilaiBackup(v[k]); }); return o; }
+    return v;
+  };
+  const keTeksSel = (v) => {
+    if (v === null || v === undefined) return '';
+    if (typeof v === 'object' && v.__tipe === 'timestamp') {
+      const d = new Date(v.iso);
+      return `${formatDateLocal(d)} ${d.toTimeString().slice(0, 8)}`;
+    }
+    if (typeof v === 'object') return JSON.stringify(v);
+    return v;
+  };
+  const jalankanBackup = async () => {
+    if (!user || user.role !== 'admin' || backupProses) return;
+    if (!window.confirm('Unduh BACKUP SELURUH DATA PIRU?\n\nAkan terunduh 2 file:\n1. Excel (mudah dibaca, 1 sheet per jenis data)\n2. JSON (cadangan lengkap untuk pemulihan)\n\nProses ini hanya membaca data, tidak mengubah atau menghapus apa pun.')) return;
+    const hasil = {}, jumlah = {}, gagal = [];
+    try {
+      for (let i = 0; i < KOLEKSI_BACKUP.length; i++) {
+        const k = KOLEKSI_BACKUP[i];
+        setBackupProses(`Membaca ${k.ket} (${i + 1}/${KOLEKSI_BACKUP.length})...`);
+        try {
+          const snap = await getDocs(collection(db, k.nama));
+          hasil[k.nama] = {};
+          snap.docs.forEach(d => { hasil[k.nama][d.id] = keNilaiBackup(d.data()); });
+          jumlah[k.nama] = snap.docs.length;
+        } catch (e) {
+          console.error('Backup gagal membaca', k.nama, e);
+          gagal.push(k.nama); hasil[k.nama] = {}; jumlah[k.nama] = 0;
+        }
+      }
+      const sekarang = new Date();
+      const tglFile = `${formatDateLocal(sekarang)}_${sekarang.toTimeString().slice(0, 5).replace(':', '')}`;
+
+      // 1) JSON lengkap
+      setBackupProses('Menyusun file JSON...');
+      const isiJson = { aplikasi: 'PIRU - BPS Kabupaten Seram Bagian Barat', jenis: 'backup-lengkap', versiFormat: 1, dibuatPada: sekarang.toISOString(), dibuatOleh: user.name, jumlahDokumen: jumlah, koleksi: hasil };
+      saveAs(new Blob([JSON.stringify(isiJson, null, 1)], { type: 'application/json' }), `Backup_PIRU_${tglFile}.json`);
+
+      // 2) Excel mudah dibaca
+      setBackupProses('Menyusun file Excel...');
+      const wb = new ExcelJS.Workbook();
+      const ringkas = wb.addWorksheet('RINGKASAN');
+      ringkas.columns = [{ header: 'Jenis Data', key: 'k', width: 22 }, { header: 'Keterangan', key: 'ket', width: 55 }, { header: 'Jumlah Data', key: 'n', width: 14 }, { header: 'Status', key: 'st', width: 16 }];
+      ringkas.getRow(1).font = { bold: true };
+      KOLEKSI_BACKUP.forEach(k => ringkas.addRow({ k: k.nama, ket: k.ket, n: jumlah[k.nama], st: gagal.includes(k.nama) ? 'GAGAL DIBACA' : 'OK' }));
+      ringkas.addRow({});
+      ringkas.addRow({ k: 'Dibuat pada', ket: `${formatDateLocal(sekarang)} ${sekarang.toTimeString().slice(0, 8)}` });
+      ringkas.addRow({ k: 'Dibuat oleh', ket: user.name });
+      ringkas.addRow({ k: 'Catatan', ket: 'Kolom password tidak ditampilkan di Excel demi keamanan (tetap tersimpan di file JSON). Simpan kedua file di tempat yang aman.' });
+      KOLEKSI_BACKUP.forEach(k => {
+        const docs = hasil[k.nama] || {};
+        const ids = Object.keys(docs);
+        const kolom = [];
+        ids.forEach(id => Object.keys(docs[id] || {}).forEach(f => { if (!kolom.includes(f) && f !== 'password') kolom.push(f); }));
+        const ws = wb.addWorksheet(k.nama.slice(0, 31));
+        ws.addRow(['id_dokumen', ...kolom]);
+        ws.getRow(1).font = { bold: true };
+        ws.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
+        ids.forEach(id => {
+          ws.addRow([id, ...kolom.map(f => {
+            const t = keTeksSel(docs[id][f]);
+            return typeof t === 'string' && t.length > 32000 ? t.slice(0, 32000) + ' ...(terpotong, lihat file JSON)' : t;
+          })]);
+        });
+        ws.columns.forEach(c => { c.width = 18; });
+        ws.views = [{ state: 'frozen', ySplit: 1 }];
+      });
+      const buffer = await wb.xlsx.writeBuffer();
+      saveAs(new Blob([buffer]), `Backup_PIRU_${tglFile}.xlsx`);
+
+      const total = Object.values(jumlah).reduce((a, b) => a + b, 0);
+      alert(gagal.length
+        ? `Backup selesai dengan catatan: ${gagal.join(', ')} gagal dibaca. Total ${total} data terunduh.`
+        : `Backup selesai. Total ${total} data dari ${KOLEKSI_BACKUP.length} jenis data terunduh (Excel + JSON).`);
+    } catch (err) {
+      console.error(err);
+      alert('Backup gagal. Silakan coba lagi.');
+    } finally {
+      setBackupProses('');
+    }
+  };
+
   const cekSiapCetakLembur = (ym, data, judul) => {
     if (ym < REKAP_PRESENSI_MULAI) { alert(`${judul} berlaku mulai periode Oktober 2026.`); return false; }
     if (data.jumlahSah === 0) { alert(`Belum ada lembur yang disetujui untuk ${namaBulanTahun(ym)}.`); return false; }
@@ -4853,6 +4960,20 @@ const exportRekapKJKTahunan = async () => {
 
         {activeTab === 'users' && (
             <div className="mb-10">
+              {/* BARU: BACKUP SELURUH DATA (Admin) */}
+              {user.role === 'admin' && (
+                <div className="bg-white rounded-2xl shadow-sm border border-emerald-100 p-5 md:p-6 mb-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                  <div>
+                    <p className="text-sm font-semibold text-slate-800 flex items-center gap-2"><Download size={16} className="text-emerald-600"/> Backup Seluruh Data</p>
+                    <p className="text-[10px] text-slate-500 mt-1 leading-relaxed">Mengunduh seluruh data PIRU (pegawai, pekerjaan, agenda, penilaian, KJK, KOB, BAKIRA, Pegawai Prima, lembur, dan pengaturan) ke 2 file: Excel (mudah dibaca) dan JSON (cadangan lengkap). Hanya membaca, tidak mengubah data.</p>
+                    {backupProses && <p className="text-[10px] font-semibold text-emerald-700 mt-2 flex items-center gap-1.5"><Loader2 size={12} className="animate-spin"/> {backupProses}</p>}
+                  </div>
+                  <button onClick={jalankanBackup} disabled={!!backupProses}
+                    className="shrink-0 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white px-5 py-2.5 rounded-lg text-xs font-semibold flex items-center gap-2 shadow-sm">
+                    {backupProses ? <><Loader2 size={14} className="animate-spin"/> Memproses...</> : <><Download size={14}/> Backup Data</>}
+                  </button>
+                </div>
+              )}
               <div className="bg-white rounded-2xl shadow-sm border overflow-hidden p-6 mb-6">
                 <table className="w-full text-left text-xs">
                   <thead>
