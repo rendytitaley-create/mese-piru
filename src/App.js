@@ -323,6 +323,9 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
   const [targetView, setTargetView] = useState('target'); // 'target' | 'tim'
   const [timForm, setTimForm] = useState(null); // null = tidak sedang mengisi form tim
   const [targetForm, setTargetForm] = useState(null); // null = tidak sedang mengisi form target
+  const [masterIku, setMasterIku] = useState([]); // daftar Master IKU (diisi Admin di Data Pegawai)
+  const [masterIkuBaru, setMasterIkuBaru] = useState('');
+  const [gantiKetua, setGantiKetua] = useState(null); // { timId, ketua } — Admin mengganti ketua tim
   const [alokasiForm, setAlokasiForm] = useState(null); // { targetId, nilai: {username: volume} } — Tahap 2
   // === TAHAP 2B (2027): PENGAJUAN LEMBUR TIM oleh Ketua Tim ===
   const [lemburTim, setLemburTim] = useState([]); // koleksi lembur_tim
@@ -460,7 +463,10 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
     const unsubLemburTim = onSnapshot(collection(db, "lembur_tim"), (snap) => {
       setLemburTim(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
-    return () => { unsubTim(); unsubTarget(); unsubLemburTim(); };
+    const unsubMasterIku = onSnapshot(doc(db, "settings", "master_iku"), (d) => {
+      setMasterIku(d.exists() ? ((d.data() || {}).daftar || []) : []);
+    });
+    return () => { unsubTim(); unsubTarget(); unsubLemburTim(); unsubMasterIku(); };
   }, [user]);
 
   // === BARU: LISTENER PENGATURAN LEMBUR (daftar tanggal merah & pemetaan NIP -> pegawai) ===
@@ -1156,8 +1162,15 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
   const TARGET_TIM_MULAI = '2027-01';
   const namaPegawai = (un) => (users.find(u => u.username === un) || {}).name || un || '-';
   const timAktif = timKerja.filter(t => t.aktif !== false).sort((a, b) => (a.nama || '').localeCompare(b.nama || ''));
-  const isKetuaTim = (tim) => !!user && tim && tim.ketua === user.username;
-  const timSayaPimpin = !user ? [] : timAktif.filter(t => t.ketua === user.username);
+  // Hak ketua tim mengikuti ROLE di Data Pegawai: hanya pegawai ber-role "ketua" yang dapat
+  // membuat/mengelola tim. Jika role ketua dicabut Admin, haknya otomatis berhenti dan tim
+  // ditandai "Perlu ketua baru" sampai Admin mengalihkannya (Ganti Ketua).
+  const roleSaatIni = (un) => (users.find(u => u.username === un) || {}).role || '';
+  const sayaKetuaRole = !!user && (roleSaatIni(user.username) || user.role) === 'ketua';
+  const ketuaMasihAktif = (tim) => !!tim && roleSaatIni(tim.ketua) === 'ketua';
+  const isKetuaTim = (tim) => !!user && !!tim && tim.ketua === user.username && sayaKetuaRole;
+  const bolehKelolaTim = (tim) => !!user && (user.role === 'admin' || (tim ? isKetuaTim(tim) : sayaKetuaRole));
+  const timSayaPimpin = !user ? [] : timAktif.filter(t => isKetuaTim(t));
   const timSayaIkuti = !user ? [] : timAktif.filter(t => t.ketua === user.username || (t.anggota || []).includes(user.username));
   const targetPendingCount = !user || !['pimpinan', 'admin'].includes(user.role) ? 0 : targetTim.filter(t => t.status === 'diajukan').length;
   const riwayatTarget = (aksi, catatan = '') => ({ aksi, oleh: user ? user.name : '', waktu: new Date().toISOString(), catatan });
@@ -1168,18 +1181,27 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
     dikembalikan: { label: 'Dikembalikan', cls: 'bg-red-100 text-red-700' }
   };
 
-  // --- Data Tim (Admin) ---
+  // --- Data Tim: dibuat & dikelola Ketua Tim sendiri (Admin tetap bisa membantu) ---
+  const ymSekarang = () => formatDateLocal(new Date()).slice(0, 7);
   const simpanTim = async () => {
-    if (!user || user.role !== 'admin' || !timForm) return;
+    if (!user || !timForm) return;
+    const baru = !timForm.id;
+    const lama = baru ? null : timKerja.find(t => t.id === timForm.id);
+    if (!(baru ? (user.role === 'admin' || sayaKetuaRole) : bolehKelolaTim(lama))) { alert('Hanya Ketua Tim (role Ketua Tim di Data Pegawai) atau Admin yang dapat mengelola tim ini.'); return; }
     const nama = (timForm.nama || '').trim();
     if (!nama) { alert('Nama tim wajib diisi.'); return; }
-    if (!timForm.ketua) { alert('Ketua tim wajib dipilih.'); return; }
-    const anggota = (timForm.anggota || []).filter(un => un !== timForm.ketua);
-    const iku = String(timForm.ikuText || '').split('\n').map(x => x.trim()).filter(Boolean);
-    const data = { nama, ketua: timForm.ketua, anggota, iku, aktif: timForm.aktif !== false, diubahOleh: user.name, diubahAt: serverTimestamp() };
+    const ketua = baru ? (user.role === 'admin' ? timForm.ketua : user.username) : lama.ketua;
+    if (!ketua) { alert('Ketua tim wajib dipilih.'); return; }
+    if (baru && roleSaatIni(ketua) !== 'ketua') { alert('Ketua tim harus pegawai dengan role "Ketua Tim" di Data Pegawai.'); return; }
+    const anggota = (timForm.anggota || []).filter(un => un !== ketua);
+    const iku = (timForm.iku || []).filter(Boolean);
+    const data = { nama, anggota, iku, aktif: timForm.aktif !== false, diubahOleh: user.name, diubahAt: serverTimestamp() };
     try {
-      if (timForm.id) await safeUpdateDoc(doc(db, "tim_kerja", timForm.id), data);
-      else await safeAddDoc(collection(db, "tim_kerja"), { ...data, createdAt: serverTimestamp() });
+      if (!baru) await safeUpdateDoc(doc(db, "tim_kerja", timForm.id), data);
+      else await safeAddDoc(collection(db, "tim_kerja"), {
+        ...data, ketua, dibuatOleh: user.name, createdAt: serverTimestamp(),
+        riwayatKetua: [{ username: ketua, nama: namaPegawai(ketua), mulai: ymSekarang(), oleh: user.name, waktu: new Date().toISOString() }]
+      });
       setTimForm(null);
     } catch (err) {
       if (err && err.message === 'demo-mode') return;
@@ -1187,7 +1209,7 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
     }
   };
   const hapusTim = async (tim) => {
-    if (!user || user.role !== 'admin') return;
+    if (!bolehKelolaTim(tim)) return;
     const adaTarget = targetTim.some(t => t.timId === tim.id);
     if (adaTarget) {
       if (!window.confirm(`Tim "${tim.nama}" sudah memiliki target. Tim tidak dihapus, tetapi DINONAKTIFKAN (data target tetap tersimpan). Lanjutkan?`)) return;
@@ -1196,6 +1218,32 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
     }
     if (!window.confirm(`Hapus tim "${tim.nama}"?`)) return;
     try { await safeDeleteDoc(doc(db, "tim_kerja", tim.id)); } catch (err) { if (!(err && err.message === 'demo-mode')) alert('Gagal menghapus tim.'); }
+  };
+  // Admin mengalihkan tim ke ketua baru. Target, alokasi, realisasi & pengajuan lembur tetap di tim (tidak hilang).
+  const gantiKetuaTim = async () => {
+    if (!user || user.role !== 'admin' || !gantiKetua) return;
+    const tim = timKerja.find(t => t.id === gantiKetua.timId);
+    const baruUn = gantiKetua.ketua;
+    if (!tim || !baruUn || baruUn === tim.ketua) { setGantiKetua(null); return; }
+    if (roleSaatIni(baruUn) !== 'ketua') { alert('Ketua baru harus pegawai dengan role "Ketua Tim" di Data Pegawai.'); return; }
+    if (!window.confirm(`Alihkan tim "${tim.nama}" dari ${namaPegawai(tim.ketua)} kepada ${namaPegawai(baruUn)}?\n\nSeluruh target, alokasi, realisasi, dan pengajuan lembur tim tetap tersimpan dan dilanjutkan oleh ketua baru.`)) return;
+    const entri = [];
+    if (!(tim.riwayatKetua || []).length) entri.push({ username: tim.ketua, nama: namaPegawai(tim.ketua), mulai: '-', oleh: '-', waktu: '' });
+    entri.push({ username: baruUn, nama: namaPegawai(baruUn), mulai: ymSekarang(), oleh: user.name, waktu: new Date().toISOString() });
+    try {
+      await safeUpdateDoc(doc(db, "tim_kerja", tim.id), {
+        ketua: baruUn, anggota: (tim.anggota || []).filter(x => x !== baruUn),
+        riwayatKetua: arrayUnion(...entri), diubahOleh: user.name, diubahAt: serverTimestamp()
+      });
+      setGantiKetua(null);
+    } catch (err) { if (!(err && err.message === 'demo-mode')) alert('Gagal mengganti ketua tim.'); }
+  };
+  // Master IKU (Admin, di Data Pegawai) — dipilih Ketua Tim saat membuat tim.
+  // IKU per ketua yang lama (assignedIKU, dipakai KOB) TIDAK diubah.
+  const simpanMasterIku = async (daftarBaru) => {
+    if (!user || user.role !== 'admin') return;
+    try { await safeSetDoc(doc(db, "settings", "master_iku"), { daftar: daftarBaru, diubahOleh: user.name, diubahAt: serverTimestamp() }); }
+    catch (err) { if (!(err && err.message === 'demo-mode')) alert('Gagal menyimpan Master IKU.'); }
   };
 
   // --- Target Bulanan Tim (Ketua menyusun) ---
@@ -4451,7 +4499,7 @@ const exportRekapKJKTahunan = async () => {
           const berlaku = ym >= TARGET_TIM_MULAI;
           const isAdmin = user.role === 'admin', isPimpinan = user.role === 'pimpinan' || user.role === 'admin'; // isPimpinan = boleh memutuskan (Admin ikut)
           const gantiBulanT = (delta) => { const d = new Date(selectedYear, selectedMonth - 1 + delta, 1); setSelectedMonth(d.getMonth() + 1); setSelectedYear(d.getFullYear()); };
-          const timTampil = (isAdmin || isPimpinan) ? timAktif : [...timSayaPimpin, ...timSayaIkuti.filter(t => t.ketua !== user.username)];
+          const timTampil = (isAdmin || isPimpinan) ? timAktif : [...timSayaPimpin, ...timSayaIkuti.filter(t => !timSayaPimpin.includes(t))];
           const kandidat = users.filter(u => u.role !== 'admin' && u.status !== 'nonaktif' && u.status !== 'Nonaktif').sort((a, b) => (a.name || '').localeCompare(b.name || ''));
           const inputCls = "w-full p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-none focus:border-indigo-400";
           const urutTarget = (a, b) => ((a.jenis === 'adhoc') - (b.jenis === 'adhoc')) || (((a.createdAt && a.createdAt.seconds) || 0) - ((b.createdAt && b.createdAt.seconds) || 0));
@@ -4465,7 +4513,7 @@ const exportRekapKJKTahunan = async () => {
                     <div className="bg-indigo-500/10 p-3 rounded-xl text-indigo-300"><Target size={22}/></div>
                     <div>
                       <h3 className="font-semibold text-sm tracking-tight">Target Kerja Tim</h3>
-                      <p className="text-[10px] text-slate-400 mt-1 leading-relaxed">Ketua tim menyusun target bulanan (rutin &amp; tambahan/adhoc), lalu disetujui Pimpinan. Berlaku mulai Januari 2027.</p>
+                      <p className="text-[10px] text-slate-400 mt-1 leading-relaxed">Ketua Tim membentuk timnya &amp; menyusun target bulanan (rutin &amp; tambahan/adhoc), lalu disetujui Pimpinan. Berlaku mulai Januari 2027.</p>
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -4485,12 +4533,15 @@ const exportRekapKJKTahunan = async () => {
               {targetView === 'tim' ? (
                 /* ================= DATA TIM ================= */
                 <div className="space-y-6">
-                  {isAdmin && !timForm && (
-                    <button onClick={() => setTimForm({ nama: '', ketua: '', anggota: [], ikuText: '', aktif: true })} className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2.5 rounded-lg text-xs font-semibold flex items-center gap-2"><Plus size={14}/> Tambah Tim</button>
+                  {(isAdmin || sayaKetuaRole) && !timForm && (
+                    <button onClick={() => setTimForm({ nama: '', ketua: isAdmin ? '' : user.username, anggota: [], iku: [], aktif: true })} className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2.5 rounded-lg text-xs font-semibold flex items-center gap-2"><Plus size={14}/> Buat Tim</button>
                   )}
-                  {isAdmin && timForm && (
+                  {!isAdmin && !sayaKetuaRole && (
+                    <p className="text-[10px] text-slate-500">Tim dibuat oleh Ketua Tim. Anda dapat melihat daftar tim dan anggotanya di bawah ini.</p>
+                  )}
+                  {timForm && (
                     <div className="bg-white rounded-2xl border border-indigo-100 shadow-sm p-5 md:p-6 space-y-4">
-                      <p className="text-sm font-semibold text-slate-800">{timForm.id ? 'Ubah Tim' : 'Tambah Tim'}</p>
+                      <p className="text-sm font-semibold text-slate-800">{timForm.id ? 'Ubah Tim' : 'Buat Tim'}</p>
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <div>
                           <p className="text-[10px] font-semibold text-slate-500 mb-1.5">Nama Tim</p>
@@ -4498,10 +4549,14 @@ const exportRekapKJKTahunan = async () => {
                         </div>
                         <div>
                           <p className="text-[10px] font-semibold text-slate-500 mb-1.5">Ketua Tim</p>
-                          <select className={inputCls} value={timForm.ketua} onChange={e => setTimForm({ ...timForm, ketua: e.target.value, anggota: (timForm.anggota || []).filter(x => x !== e.target.value) })}>
-                            <option value="">-- Pilih ketua tim --</option>
-                            {kandidat.map(u => <option key={u.username} value={u.username}>{u.name}</option>)}
-                          </select>
+                          {isAdmin && !timForm.id ? (
+                            <select className={inputCls} value={timForm.ketua} onChange={e => setTimForm({ ...timForm, ketua: e.target.value, anggota: (timForm.anggota || []).filter(x => x !== e.target.value) })}>
+                              <option value="">-- Pilih ketua tim --</option>
+                              {kandidat.filter(u => u.role === 'ketua').map(u => <option key={u.username} value={u.username}>{u.name}</option>)}
+                            </select>
+                          ) : (
+                            <p className="p-2.5 bg-slate-100 rounded-lg text-xs font-semibold text-slate-700">{namaPegawai(timForm.ketua)}{timForm.id && isAdmin ? <span className="font-normal text-slate-500"> &middot; ganti lewat tombol "Ganti Ketua"</span> : null}</p>
+                          )}
                         </div>
                       </div>
                       <div>
@@ -4517,10 +4572,24 @@ const exportRekapKJKTahunan = async () => {
                         </div>
                       </div>
                       <div>
-                        <p className="text-[10px] font-semibold text-slate-500 mb-1.5">IKU Tim (satu per baris, opsional)</p>
-                        <textarea rows={3} className={inputCls} value={timForm.ikuText} onChange={e => setTimForm({ ...timForm, ikuText: e.target.value })} placeholder="mis. Persentase publikasi statistik yang tepat waktu"/>
+                        <p className="text-[10px] font-semibold text-slate-500 mb-1.5">IKU Tim (pilih dari Master IKU, boleh lebih dari satu)</p>
+                        {(() => {
+                          const opsi = [...masterIku, ...(timForm.iku || []).filter(k => !masterIku.includes(k))];
+                          if (opsi.length === 0) return <p className="text-[10px] text-amber-700 bg-amber-50 rounded-lg p-2.5">Master IKU belum diisi. {isAdmin ? 'Isi di menu Data Pegawai > Master IKU.' : 'Hubungi Admin untuk mengisi Master IKU di menu Data Pegawai.'}</p>;
+                          return (
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-56 overflow-y-auto">
+                              {opsi.map(k => (
+                                <label key={k} className="flex items-start gap-2 p-2 rounded-lg border border-slate-100 hover:bg-slate-50 cursor-pointer text-[11px] text-slate-700">
+                                  <input type="checkbox" className="w-4 h-4 mt-0.5 accent-indigo-600 shrink-0" checked={(timForm.iku || []).includes(k)}
+                                    onChange={e => setTimForm({ ...timForm, iku: e.target.checked ? [...(timForm.iku || []), k] : (timForm.iku || []).filter(x => x !== k) })}/>
+                                  <span>{k}{!masterIku.includes(k) && <span className="text-[9px] text-slate-400"> (tidak ada di master)</span>}</span>
+                                </label>
+                              ))}
+                            </div>
+                          );
+                        })()}
                       </div>
-                      {timForm.id && (
+                      {timForm.id && isAdmin && (
                         <label className="flex items-center gap-2 text-[11px] text-slate-600"><input type="checkbox" className="w-4 h-4 accent-indigo-600" checked={timForm.aktif !== false} onChange={e => setTimForm({ ...timForm, aktif: e.target.checked })}/> Tim aktif</label>
                       )}
                       <div className="flex gap-2">
@@ -4531,7 +4600,7 @@ const exportRekapKJKTahunan = async () => {
                   )}
                   {(isAdmin ? [...timKerja].sort((a, b) => ((a.aktif === false) - (b.aktif === false)) || (a.nama || '').localeCompare(b.nama || '')) : timAktif).length === 0 ? (
                     <div className="bg-white rounded-2xl border border-dashed border-slate-200 p-10 text-center">
-                      <p className="text-[11px] font-semibold text-slate-400">{isAdmin ? 'Belum ada tim. Klik "Tambah Tim" untuk membuat tim pertama.' : 'Belum ada data tim. Hubungi Admin.'}</p>
+                      <p className="text-[11px] font-semibold text-slate-400">{(isAdmin || sayaKetuaRole) ? 'Belum ada tim. Klik "Buat Tim" untuk membuat tim.' : 'Belum ada tim. Tim dibentuk oleh masing-masing Ketua Tim.'}</p>
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -4540,15 +4609,32 @@ const exportRekapKJKTahunan = async () => {
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0">
                               <p className="text-sm font-semibold text-slate-800 flex items-center gap-2"><Network size={15} className="text-indigo-500 shrink-0"/> {t.nama}{t.aktif === false && <span className="text-[8px] font-semibold bg-slate-200 text-slate-600 px-2 py-0.5 rounded">Nonaktif</span>}</p>
-                              <p className="text-[10px] text-slate-500 mt-1">Ketua: <span className="font-semibold text-slate-700">{namaPegawai(t.ketua)}</span></p>
+                              <p className="text-[10px] text-slate-500 mt-1">Ketua: <span className="font-semibold text-slate-700">{namaPegawai(t.ketua)}</span>
+                                {!ketuaMasihAktif(t) && <span className="ml-1.5 text-[8px] font-semibold bg-red-100 text-red-700 px-2 py-0.5 rounded">Perlu ketua baru</span>}</p>
                             </div>
-                            {isAdmin && (
-                              <div className="flex gap-1.5 shrink-0">
-                                <button onClick={() => setTimForm({ id: t.id, nama: t.nama || '', ketua: t.ketua || '', anggota: t.anggota || [], ikuText: (t.iku || []).join('\n'), aktif: t.aktif !== false })} className="p-2 bg-indigo-50 text-indigo-600 rounded-lg hover:bg-indigo-100"><Edit3 size={13}/></button>
-                                <button onClick={() => hapusTim(t)} className="p-2 bg-red-50 text-red-500 rounded-lg hover:bg-red-100"><Trash2 size={13}/></button>
-                              </div>
-                            )}
+                            <div className="flex gap-1.5 shrink-0">
+                              {isAdmin && <button onClick={() => setGantiKetua(gantiKetua && gantiKetua.timId === t.id ? null : { timId: t.id, ketua: '' })} className="px-2.5 py-2 bg-amber-50 text-amber-700 rounded-lg hover:bg-amber-100 text-[10px] font-semibold">Ganti Ketua</button>}
+                              {bolehKelolaTim(t) && (
+                                <>
+                                  <button onClick={() => setTimForm({ id: t.id, nama: t.nama || '', ketua: t.ketua || '', anggota: t.anggota || [], iku: t.iku || [], aktif: t.aktif !== false })} className="p-2 bg-indigo-50 text-indigo-600 rounded-lg hover:bg-indigo-100"><Edit3 size={13}/></button>
+                                  <button onClick={() => hapusTim(t)} className="p-2 bg-red-50 text-red-500 rounded-lg hover:bg-red-100"><Trash2 size={13}/></button>
+                                </>
+                              )}
+                            </div>
                           </div>
+                          {isAdmin && gantiKetua && gantiKetua.timId === t.id && (
+                            <div className="mt-3 p-3 bg-amber-50/60 border border-amber-100 rounded-xl space-y-2">
+                              <p className="text-[10px] font-semibold text-amber-800">Pilih ketua baru (pegawai dengan role Ketua Tim):</p>
+                              <select className={inputCls} value={gantiKetua.ketua} onChange={e => setGantiKetua({ ...gantiKetua, ketua: e.target.value })}>
+                                <option value="">-- Pilih ketua baru --</option>
+                                {users.filter(u => u.role === 'ketua' && u.username !== t.ketua && u.status !== 'nonaktif' && u.status !== 'Nonaktif').sort((a, b) => (a.name || '').localeCompare(b.name || '')).map(u => <option key={u.username} value={u.username}>{u.name}</option>)}
+                              </select>
+                              <div className="flex gap-2">
+                                <button disabled={!gantiKetua.ketua} onClick={gantiKetuaTim} className="bg-amber-600 disabled:bg-slate-300 hover:bg-amber-700 text-white px-3 py-1.5 rounded-lg text-[10px] font-semibold">Alihkan Tim</button>
+                                <button onClick={() => setGantiKetua(null)} className="bg-white border border-slate-200 text-slate-500 px-3 py-1.5 rounded-lg text-[10px] font-semibold">Batal</button>
+                              </div>
+                            </div>
+                          )}
                           <p className="text-[9px] font-semibold text-slate-400 mt-4 mb-1.5">Anggota ({(t.anggota || []).length})</p>
                           <div className="flex flex-wrap gap-1.5">
                             {(t.anggota || []).length === 0 ? <span className="text-[10px] text-slate-400">Belum ada anggota</span> : (t.anggota || []).map(un => <span key={un} className="text-[10px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full">{namaPegawai(un)}</span>)}
@@ -4558,6 +4644,12 @@ const exportRekapKJKTahunan = async () => {
                               <p className="text-[9px] font-semibold text-slate-400 mt-4 mb-1.5">IKU Tim</p>
                               <ul className="space-y-1">{t.iku.map((k, i) => <li key={i} className="text-[10px] text-slate-600">&bull; {k}</li>)}</ul>
                             </>
+                          )}
+                          {(t.riwayatKetua || []).length > 1 && (
+                            <details className="mt-3">
+                              <summary className="text-[9px] font-semibold text-indigo-600 cursor-pointer">Riwayat ketua ({t.riwayatKetua.length})</summary>
+                              <ul className="mt-1 space-y-0.5">{t.riwayatKetua.map((r, i) => <li key={i} className="text-[9px] text-slate-500">{r.nama} &middot; mulai {r.mulai && r.mulai !== '-' ? namaBulanTahun(r.mulai) : 'awal'}{r.oleh && r.oleh !== '-' ? ` (dicatat ${r.oleh})` : ''}</li>)}</ul>
+                            </details>
                           )}
                         </div>
                       ))}
@@ -4597,6 +4689,7 @@ const exportRekapKJKTahunan = async () => {
                         <div className="px-5 md:px-6 py-4 bg-slate-50 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-3">
                           <div>
                             <p className="text-xs font-semibold text-slate-800 flex items-center gap-2"><Network size={14} className="text-indigo-500"/> {tim.nama} {saya && <span className="text-[8px] font-semibold bg-indigo-600 text-white px-2 py-0.5 rounded">Tim Anda</span>}</p>
+                            {!ketuaMasihAktif(tim) && <p className="text-[9px] font-semibold text-red-600 mt-0.5">Ketua tim ini tidak lagi ber-role Ketua Tim. Perlu ketua baru (Admin: Data Tim &gt; Ganti Ketua).</p>}
                             <p className="text-[9px] text-slate-400 mt-0.5">Ketua: {namaPegawai(tim.ketua)} &middot; {(tim.anggota || []).length} anggota &middot; {semua.filter(t => t.status === 'disetujui').length} dari {semua.length} target disetujui</p>
                           </div>
                           <div className="flex flex-wrap gap-2">
@@ -5783,6 +5876,29 @@ const exportRekapKJKTahunan = async () => {
 
         {activeTab === 'users' && (
             <div className="mb-10">
+              {/* BARU (2027): MASTER IKU — dipilih Ketua Tim saat membentuk tim */}
+              {user.role === 'admin' && (
+                <div className="bg-white rounded-2xl shadow-sm border border-indigo-100 p-5 md:p-6 mb-6">
+                  <p className="text-sm font-semibold text-slate-800 flex items-center gap-2"><Target size={16} className="text-indigo-600"/> Master IKU (Tim Kerja 2027)</p>
+                  <p className="text-[10px] text-slate-500 mt-1 leading-relaxed">Daftar IKU yang dapat dipilih Ketua Tim saat membentuk tim. IKU per ketua tim di form pegawai (dipakai menu KOB) tidak berubah.</p>
+                  <div className="flex gap-2 mt-4">
+                    <input value={masterIkuBaru} onChange={e => setMasterIkuBaru(e.target.value)} placeholder="Tulis IKU baru, lalu klik Tambah" className="flex-1 p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-none focus:border-indigo-400"/>
+                    <button disabled={!masterIkuBaru.trim()} onClick={() => { const v = masterIkuBaru.trim(); if (masterIku.includes(v)) { alert('IKU ini sudah ada.'); return; } simpanMasterIku([...masterIku, v]); setMasterIkuBaru(''); }} className="bg-indigo-600 disabled:bg-slate-300 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5"><Plus size={13}/> Tambah</button>
+                  </div>
+                  {masterIku.length === 0 ? (
+                    <p className="text-[10px] text-slate-400 mt-3">Belum ada IKU di master.</p>
+                  ) : (
+                    <ol className="mt-3 space-y-1.5">
+                      {masterIku.map((k, i) => (
+                        <li key={k} className="flex items-start justify-between gap-3 text-[11px] text-slate-700 bg-slate-50 rounded-lg px-3 py-2">
+                          <span>{i + 1}. {k}</span>
+                          <button onClick={() => { if (window.confirm(`Hapus IKU "${k}" dari master? Tim yang sudah memakai IKU ini tidak berubah.`)) simpanMasterIku(masterIku.filter(x => x !== k)); }} className="text-red-400 hover:text-red-600 shrink-0"><Trash2 size={13}/></button>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                </div>
+              )}
               {/* BARU: BACKUP SELURUH DATA (Admin) */}
               {user.role === 'admin' && (
                 <div className="bg-white rounded-2xl shadow-sm border border-emerald-100 p-5 md:p-6 mb-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
