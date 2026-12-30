@@ -324,6 +324,9 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
   const [timForm, setTimForm] = useState(null); // null = tidak sedang mengisi form tim
   const [targetForm, setTargetForm] = useState(null); // null = tidak sedang mengisi form target
   const [alokasiForm, setAlokasiForm] = useState(null); // { targetId, nilai: {username: volume} } — Tahap 2
+  // === TAHAP 2B (2027): PENGAJUAN LEMBUR TIM oleh Ketua Tim ===
+  const [lemburTim, setLemburTim] = useState([]); // koleksi lembur_tim
+  const [lemburTimForm, setLemburTimForm] = useState(null); // null = tidak sedang mengisi
   const [lemburPengaturan, setLemburPengaturan] = useState({}); // { tanggal_merah: { daftar: {YYYY-MM-DD: ket} }, nip_map: { map: {nip: username} } }
   const [presensiUploadHasil, setPresensiUploadHasil] = useState([]); // hasil baca PDF sebelum disimpan
   const [presensiUploadProses, setPresensiUploadProses] = useState(false);
@@ -454,7 +457,10 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
     const unsubTarget = onSnapshot(collection(db, "target_tim"), (snap) => {
       setTargetTim(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
-    return () => { unsubTim(); unsubTarget(); };
+    const unsubLemburTim = onSnapshot(collection(db, "lembur_tim"), (snap) => {
+      setLemburTim(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    });
+    return () => { unsubTim(); unsubTarget(); unsubLemburTim(); };
   }, [user]);
 
   // === BARU: LISTENER PENGATURAN LEMBUR (daftar tanggal merah & pemetaan NIP -> pegawai) ===
@@ -576,6 +582,11 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
 
   const handleAddAgenda = async (e) => {
     e.preventDefault();
+    // TAHAP 2B: mulai 1 Januari 2027 lembur hanya lewat Pengajuan Lembur Tim (oleh Ketua Tim)
+    if (newAgenda.isLembur && ((newAgenda.date || '') >= '2027-01-01' || (!newAgenda.id && agendaEntryMode === 'range' && (agendaEndDate || '') >= '2027-01-01'))) {
+      alert("Mulai Januari 2027, lembur tidak lagi dicentang di Agenda Kerja. Lembur diajukan oleh Ketua Tim melalui menu Lembur > Pengajuan Lembur Tim, lalu disetujui Pimpinan.\n\nHilangkan centang lembur untuk menyimpan agenda ini.");
+      return;
+    }
     try {
       if (newAgenda.id) {
         // Mode edit selalu satu hari (data yang sudah tersimpan per-hari)
@@ -739,7 +750,8 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
 
   // Semua agenda lembur (baru maupun lama) yang boleh dilihat oleh pengguna ini
   const lemburVisibleAgendas = !user ? [] : agendas.filter(a => a.isLembur && (canApproveLembur || a.userId === user.username));
-  const lemburPendingCount = !user ? 0 : agendas.filter(a => a.isLembur && a.lemburStatus === 'menunggu' && (canApproveLembur || a.userId === user.username)).length;
+  const lemburPendingCount = !user ? 0 : agendas.filter(a => a.isLembur && a.lemburStatus === 'menunggu' && (canApproveLembur || a.userId === user.username)).length
+    + (['pimpinan', 'admin'].includes(user.role) ? lemburTim.reduce((n, p) => n + (p.anggota || []).filter(x => x.status === 'menunggu').length, 0) : 0);
 
   // === BARU: ADMIN MENGATUR BUKA/TUTUP AKSES ENTRI LEMBUR PER BULAN ===
   const simpanAksesLembur = async (ym, mode, bukaUntuk = 'semua', pegawai = []) => {
@@ -1043,7 +1055,8 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
     { nama: 'lembur_presensi', ket: 'Jam presensi lembur' },
     { nama: 'lembur_pengaturan', ket: 'Tanggal merah, tarif uang lembur, pemetaan NIP' },
     { nama: 'tim_kerja', ket: 'Data tim kerja (ketua & anggota)' },
-    { nama: 'target_tim', ket: 'Target bulanan tim (rutin & adhoc)' }
+    { nama: 'target_tim', ket: 'Target bulanan tim (rutin & adhoc)' },
+    { nama: 'lembur_tim', ket: 'Pengajuan lembur tim oleh ketua tim' }
   ];
   // Ubah nilai Firestore menjadi bentuk yang bisa disimpan di JSON (Timestamp -> penanda + waktu ISO)
   const keNilaiBackup = (v) => {
@@ -1146,7 +1159,7 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
   const isKetuaTim = (tim) => !!user && tim && tim.ketua === user.username;
   const timSayaPimpin = !user ? [] : timAktif.filter(t => t.ketua === user.username);
   const timSayaIkuti = !user ? [] : timAktif.filter(t => t.ketua === user.username || (t.anggota || []).includes(user.username));
-  const targetPendingCount = !user || user.role !== 'pimpinan' ? 0 : targetTim.filter(t => t.status === 'diajukan').length;
+  const targetPendingCount = !user || !['pimpinan', 'admin'].includes(user.role) ? 0 : targetTim.filter(t => t.status === 'diajukan').length;
   const riwayatTarget = (aksi, catatan = '') => ({ aksi, oleh: user ? user.name : '', waktu: new Date().toISOString(), catatan });
   const STATUS_TARGET = {
     draf: { label: 'Draf', cls: 'bg-slate-100 text-slate-600' },
@@ -1328,9 +1341,99 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
     } catch (err) { if (!(err && err.message === 'demo-mode')) alert('Gagal membawa sisa target.'); }
   };
 
+  // ================================================================
+  // === TAHAP 2B: PENGAJUAN LEMBUR TIM (mulai 1 Januari 2027) ===
+  // Ketua tim mengajukan lembur: tanggal + target tim yang DISETUJUI + anggota + uraian per anggota.
+  // Pimpinan menyetujui sekaligus / per anggota. Anggota yang disetujui otomatis dibuatkan catatan
+  // lembur (agendas, isLembur, lemburStatus 'disetujui') sehingga presensi, cetak SPKL, rekap & uang
+  // lembur yang sudah ada langsung bekerja. Diajukan dua tim pada tanggal sama -> jam tetap dihitung
+  // 1x per tanggal, uraian keduanya tergabung di cetakan.
+  // ================================================================
+  const LEMBUR_TIM_MULAI = '2027-01-01';
+  const lemburTimLain = (username, tgl, kecualiId) => lemburTim.filter(p => p.id !== kecualiId && p.tanggal === tgl && (p.anggota || []).some(x => x.username === username && x.status !== 'ditolak'));
+  const ajukanLemburTim = async () => {
+    const f = lemburTimForm;
+    if (!user || !f) return;
+    const tim = timKerja.find(t => t.id === f.timId);
+    if (!isKetuaTim(tim)) { alert('Hanya ketua tim yang dapat mengajukan lembur tim.'); return; }
+    if (!f.tanggal || f.tanggal < LEMBUR_TIM_MULAI) { alert('Pengajuan lembur tim berlaku untuk tanggal mulai 1 Januari 2027.'); return; }
+    const target = targetTim.find(t => t.id === f.targetId);
+    if (!target || target.status !== 'disetujui' || target.ym !== f.tanggal.slice(0, 7)) { alert('Pilih target tim yang sudah DISETUJUI pada bulan lembur tersebut.'); return; }
+    const anggota = (f.anggota || []).filter(x => x.pilih);
+    if (anggota.length === 0) { alert('Pilih minimal satu anggota.'); return; }
+    if (anggota.some(x => !(x.uraian || '').trim())) { alert('Uraian pekerjaan lembur setiap anggota wajib diisi.'); return; }
+    const tertutup = cariBulanLemburTertutup([f.tanggal]);
+    if (tertutup) { alert(pesanLemburDitutup(tertutup)); return; }
+    const ganda = anggota.filter(x => lemburTimLain(x.username, f.tanggal).length > 0).map(x => namaPegawai(x.username));
+    if (!window.confirm(`Ajukan lembur ${formatTanggalPanjang(f.tanggal)} untuk ${anggota.length} orang ke Pimpinan?${ganda.length ? `\n\nCatatan: ${ganda.join(', ')} juga diajukan tim lain di tanggal yang sama (jam lembur tetap dihitung 1x, uraian digabung).` : ''}`)) return;
+    try {
+      await safeAddDoc(collection(db, "lembur_tim"), {
+        timId: tim.id, timNama: tim.nama, ketua: user.username, ketuaNama: user.name,
+        tanggal: f.tanggal, targetId: target.id, targetUraian: target.uraian, catatan: (f.catatan || '').trim(),
+        anggota: anggota.map(x => ({ username: x.username, nama: namaPegawai(x.username), uraian: x.uraian.trim(), status: 'menunggu', agendaId: '' })),
+        terlambat: f.tanggal <= formatDateLocal(new Date()),
+        diajukanAt: serverTimestamp(), riwayat: [riwayatTarget('Diajukan ke Pimpinan', `${anggota.length} anggota`)]
+      });
+      setLemburTimForm(null);
+    } catch (err) {
+      if (err && err.message === 'demo-mode') return;
+      console.error(err); alert('Gagal mengajukan lembur tim.');
+    }
+  };
+  const hapusPengajuanLemburTim = async (pj) => {
+    if (!user || pj.ketua !== user.username || (pj.anggota || []).some(x => x.status !== 'menunggu')) return;
+    if (!window.confirm('Batalkan (hapus) pengajuan lembur tim ini?')) return;
+    try { await safeDeleteDoc(doc(db, "lembur_tim", pj.id)); } catch (err) { if (!(err && err.message === 'demo-mode')) alert('Gagal menghapus pengajuan.'); }
+  };
+  // keputusan: 'disetujui' | 'ditolak' | 'batal' (kembalikan ke menunggu); usernames = anggota yang diputuskan
+  const putuskanLemburTim = async (pj, usernames, keputusan) => {
+    if (!user || !['pimpinan', 'admin'].includes(user.role)) return; // Admin dapat melakukan semua proses Pimpinan
+    const sasaran = (pj.anggota || []).filter(x => usernames.includes(x.username) && (keputusan === 'batal' ? x.status !== 'menunggu' : x.status === 'menunggu'));
+    if (sasaran.length === 0) return;
+    let catatan = '';
+    if (keputusan === 'ditolak') {
+      const c = window.prompt(`Alasan penolakan untuk ${sasaran.map(x => x.nama).join(', ')}:`);
+      if (c === null) return;
+      if (!c.trim()) { alert('Alasan penolakan wajib diisi.'); return; }
+      catatan = c.trim();
+    } else if (keputusan === 'disetujui' && sasaran.length > 1) {
+      if (!window.confirm(`Setujui lembur ${sasaran.length} orang sekaligus?`)) return;
+    } else if (keputusan === 'batal') {
+      if (!window.confirm('Batalkan keputusan dan kembalikan ke status Menunggu?')) return;
+    }
+    try {
+      const batch = writeBatch(db);
+      const baru = (pj.anggota || []).map(x => {
+        if (!sasaran.some(y => y.username === x.username)) return x;
+        if (keputusan === 'disetujui') {
+          const ref = doc(collection(db, "agendas"));
+          batch.set(ref, {
+            taskName: x.uraian, volume: '', satuan: '', date: pj.tanggal, isLembur: true,
+            userId: x.username, userName: x.nama, isImported: true,
+            lemburStatus: 'disetujui', lemburDiajukanAt: pj.diajukanAt || serverTimestamp(), lemburTerlambat: !!pj.terlambat,
+            lemburCatatan: '', lemburDiperiksaOleh: user.name, lemburDiperiksaUsername: user.username, lemburDiperiksaAt: serverTimestamp(),
+            lemburRiwayat: [entriRiwayatLembur(`Diajukan Ketua Tim (${pj.timNama})`), entriRiwayatLembur('Disetujui')],
+            sumberLembur: 'tim', lemburTimId: pj.id, timId: pj.timId, timNama: pj.timNama, targetTimId: pj.targetId, createdAt: serverTimestamp()
+          });
+          return { ...x, status: 'disetujui', agendaId: ref.id, catatan: '' };
+        }
+        if (keputusan === 'batal' && x.agendaId) batch.delete(doc(db, "agendas", x.agendaId));
+        return { ...x, status: keputusan === 'ditolak' ? 'ditolak' : 'menunggu', agendaId: '', catatan: keputusan === 'ditolak' ? catatan : '' };
+      });
+      batch.update(doc(db, "lembur_tim", pj.id), {
+        anggota: baru, diperiksaOleh: user.name, diperiksaAt: serverTimestamp(),
+        riwayat: arrayUnion(riwayatTarget(keputusan === 'disetujui' ? 'Disetujui' : keputusan === 'ditolak' ? 'Ditolak' : 'Keputusan dibatalkan', `${sasaran.map(x => x.nama).join(', ')}${catatan ? ` — ${catatan}` : ''}`))
+      });
+      await safeBatchCommit(batch);
+    } catch (err) {
+      if (err && err.message === 'demo-mode') return;
+      console.error(err); alert('Gagal menyimpan keputusan lembur tim.');
+    }
+  };
+
   // --- Persetujuan Pimpinan ---
   const periksaTargetTim = async (items, keputusan) => {
-    if (!user || user.role !== 'pimpinan') return;
+    if (!user || !['pimpinan', 'admin'].includes(user.role)) return; // Admin dapat melakukan semua proses Pimpinan
     const sasaran = keputusan === 'batal' ? items.filter(t => t.status === 'disetujui') : items.filter(t => t.status === 'diajukan');
     if (sasaran.length === 0) return;
     let catatan = '';
@@ -1350,7 +1453,7 @@ const [bakiraLinkDoc, setBakiraLinkDoc] = useState('');
       const batch = writeBatch(db);
       sasaran.forEach(t => batch.update(doc(db, "target_tim", t.id), {
         status: statusBaru, catatanPimpinan: catatan, diperiksaOleh: user.name, diperiksaAt: serverTimestamp(),
-        riwayat: arrayUnion(riwayatTarget(keputusan === 'disetujui' ? 'Disetujui Pimpinan' : keputusan === 'batal' ? 'Persetujuan dibatalkan' : 'Dikembalikan Pimpinan', catatan))
+        riwayat: arrayUnion(riwayatTarget(keputusan === 'disetujui' ? `Disetujui ${user.role === 'admin' ? 'Admin' : 'Pimpinan'}` : keputusan === 'batal' ? 'Persetujuan dibatalkan' : `Dikembalikan ${user.role === 'admin' ? 'Admin' : 'Pimpinan'}`, catatan))
       }));
       await safeBatchCommit(batch);
     } catch (err) { if (!(err && err.message === 'demo-mode')) alert('Gagal menyimpan keputusan.'); }
@@ -4346,7 +4449,7 @@ const exportRekapKJKTahunan = async () => {
           const ym = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
           const periodeLabelT = `${namaBulanT[selectedMonth - 1]} ${selectedYear}`;
           const berlaku = ym >= TARGET_TIM_MULAI;
-          const isAdmin = user.role === 'admin', isPimpinan = user.role === 'pimpinan';
+          const isAdmin = user.role === 'admin', isPimpinan = user.role === 'pimpinan' || user.role === 'admin'; // isPimpinan = boleh memutuskan (Admin ikut)
           const gantiBulanT = (delta) => { const d = new Date(selectedYear, selectedMonth - 1 + delta, 1); setSelectedMonth(d.getMonth() + 1); setSelectedYear(d.getFullYear()); };
           const timTampil = (isAdmin || isPimpinan) ? timAktif : [...timSayaPimpin, ...timSayaIkuti.filter(t => t.ketua !== user.username)];
           const kandidat = users.filter(u => u.role !== 'admin' && u.status !== 'nonaktif' && u.status !== 'Nonaktif').sort((a, b) => (a.name || '').localeCompare(b.name || ''));
@@ -4736,7 +4839,9 @@ const exportRekapKJKTahunan = async () => {
                     <div>
                       <h3 className="font-semibold text-sm tracking-tight">{canApproveLembur ? 'Persetujuan Lembur Pegawai' : 'Pengajuan Lembur Saya'}</h3>
                       <p className="text-[10px] text-slate-400 mt-1 leading-relaxed">
-                        {canApproveLembur
+                        {monthPrefix >= '2027-01'
+                          ? 'Mulai 2027 lembur diajukan Ketua Tim beserta anggotanya (Pengajuan Lembur Tim) dan dianggap sah setelah disetujui Pimpinan.'
+                          : canApproveLembur
                           ? 'Uraian kegiatan lembur diambil otomatis dari Agenda Kerja yang dicentang "Lembur". Lembur dianggap sah setelah disetujui.'
                           : 'Ajukan lembur melalui Agenda Kerja dengan mencentang "Kategori Lembur", sebelum hari pelaksanaan. Lembur dianggap sah setelah disetujui Pimpinan.'}
                       </p>
@@ -5130,6 +5235,150 @@ const exportRekapKJKTahunan = async () => {
 
 
               {(!canApproveLembur || (lemburView !== 'presensi' && lemburView !== 'uang')) && (<>
+              {/* === TAHAP 2B (2027): PENGAJUAN LEMBUR TIM === */}
+              {monthPrefix >= '2027-01' && (() => {
+                const isAdm = user.role === 'admin', isPim = user.role === 'pimpinan' || isAdm; // isPim = boleh memutuskan (Admin ikut)
+                const pjBulan = lemburTim.filter(p => (p.tanggal || '').startsWith(monthPrefix));
+                const terlihat = (isPim || isAdm) ? pjBulan : pjBulan.filter(p => p.ketua === user.username || (p.anggota || []).some(x => x.username === user.username));
+                const adaMenunggu = (p) => (p.anggota || []).some(x => x.status === 'menunggu');
+                const daftar = [...terlihat].sort((a, b) => (adaMenunggu(b) - adaMenunggu(a)) || (a.tanggal || '').localeCompare(b.tanggal || ''));
+                const f = lemburTimForm;
+                const timF = f && timKerja.find(t => t.id === f.timId);
+                const targetOpsi = f && timF && f.tanggal ? targetTim.filter(t => t.timId === timF.id && t.status === 'disetujui' && t.ym === f.tanggal.slice(0, 7)) : [];
+                const calonAnggota = (tim) => tim ? [tim.ketua, ...(tim.anggota || [])].filter((v, i, arr) => v && arr.indexOf(v) === i) : [];
+                const isiAnggotaDariTarget = (form, tid) => {
+                  const t = targetTim.find(x => x.id === tid);
+                  const tim = timKerja.find(x => x.id === form.timId);
+                  return calonAnggota(tim).map(un => ({ username: un, pilih: !!(t && (t.alokasi || {})[un]), uraian: t ? t.uraian : '' }));
+                };
+                const inputCls = "w-full p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-none focus:border-indigo-400";
+                const stCls = (st) => st === 'disetujui' ? 'bg-green-100 text-green-700' : st === 'ditolak' ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-700';
+                const stLabel = (st) => st === 'disetujui' ? 'Disetujui' : st === 'ditolak' ? 'Ditolak' : 'Menunggu';
+                return (
+                  <div className="bg-white rounded-2xl border border-indigo-100 shadow-sm p-5 md:p-6 mb-6">
+                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                      <div>
+                        <p className="text-sm font-semibold text-slate-800 flex items-center gap-2"><Users size={16} className="text-indigo-600"/> Pengajuan Lembur Tim {periodeLabel}</p>
+                        <p className="text-[10px] text-slate-500 mt-1 leading-relaxed">Mulai 2027 lembur diajukan Ketua Tim beserta anggotanya berdasarkan target tim yang disetujui, lalu diputuskan Pimpinan. Anggota yang disetujui otomatis masuk daftar lembur (presensi, SPKL &amp; uang lembur).</p>
+                      </div>
+                      {timSayaPimpin.length > 0 && !f && (
+                        <button onClick={() => setLemburTimForm({ timId: timSayaPimpin[0].id, tanggal: '', targetId: '', anggota: [], catatan: '' })} className="shrink-0 bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2.5 rounded-lg text-xs font-semibold flex items-center gap-2"><Plus size={14}/> Ajukan Lembur Tim</button>
+                      )}
+                    </div>
+
+                    {f && (
+                      <div className="mt-5 pt-5 border-t border-slate-100 space-y-3">
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                          <div>
+                            <p className="text-[10px] font-semibold text-slate-500 mb-1">Tim</p>
+                            <select className={inputCls} value={f.timId} onChange={e => setLemburTimForm({ ...f, timId: e.target.value, targetId: '', anggota: [] })}>
+                              {timSayaPimpin.map(t => <option key={t.id} value={t.id}>{t.nama}</option>)}
+                            </select>
+                          </div>
+                          <div>
+                            <p className="text-[10px] font-semibold text-slate-500 mb-1">Tanggal lembur</p>
+                            <input type="date" min={LEMBUR_TIM_MULAI} className={inputCls} value={f.tanggal} onChange={e => setLemburTimForm({ ...f, tanggal: e.target.value, targetId: '', anggota: [] })}/>
+                          </div>
+                          <div>
+                            <p className="text-[10px] font-semibold text-slate-500 mb-1">Target tim yang dikerjakan (wajib)</p>
+                            <select className={inputCls} disabled={!f.tanggal} value={f.targetId} onChange={e => setLemburTimForm({ ...f, targetId: e.target.value, anggota: isiAnggotaDariTarget(f, e.target.value) })}>
+                              <option value="">{!f.tanggal ? 'Pilih tanggal dulu' : targetOpsi.length ? '-- Pilih target --' : 'Tidak ada target disetujui di bulan ini'}</option>
+                              {targetOpsi.map(t => <option key={t.id} value={t.id}>{t.uraian} ({t.volume} {t.satuan}){t.jenis === 'adhoc' ? ' — Adhoc' : ''}</option>)}
+                            </select>
+                          </div>
+                        </div>
+                        {f.targetId && (
+                          <div className="space-y-2">
+                            <p className="text-[10px] font-semibold text-slate-500">Anggota yang lembur &amp; uraian pekerjaannya (anggota yang mendapat alokasi target ini sudah dicentang)</p>
+                            {(f.anggota || []).map((x, idx) => {
+                              const lain = f.tanggal ? lemburTimLain(x.username, f.tanggal) : [];
+                              return (
+                                <div key={x.username} className={`p-3 rounded-xl border ${x.pilih ? 'border-indigo-200 bg-indigo-50/40' : 'border-slate-100'}`}>
+                                  <label className="flex items-center gap-2 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                                    <input type="checkbox" className="w-4 h-4 accent-indigo-600" checked={!!x.pilih} onChange={e => setLemburTimForm({ ...f, anggota: f.anggota.map((y, i) => i === idx ? { ...y, pilih: e.target.checked } : y) })}/>
+                                    {namaPegawai(x.username)}{x.username === timF.ketua ? ' (ketua)' : ''}
+                                    {lain.length > 0 && <span className="text-[9px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded">juga diajukan: {lain.map(p => p.timNama).join(', ')}</span>}
+                                  </label>
+                                  {x.pilih && (
+                                    <textarea rows={2} className={`${inputCls} mt-2`} placeholder="Uraian pekerjaan lembur (akan menjadi uraian SPKL)" value={x.uraian}
+                                      onChange={e => setLemburTimForm({ ...f, anggota: f.anggota.map((y, i) => i === idx ? { ...y, uraian: e.target.value } : y) })}/>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                        <input className={inputCls} placeholder="Catatan untuk Pimpinan (opsional)" value={f.catatan} onChange={e => setLemburTimForm({ ...f, catatan: e.target.value })}/>
+                        <div className="flex gap-2">
+                          <button onClick={ajukanLemburTim} className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg text-[11px] font-semibold flex items-center gap-1.5"><Send size={13}/> Ajukan ke Pimpinan</button>
+                          <button onClick={() => setLemburTimForm(null)} className="bg-white border border-slate-200 text-slate-500 px-4 py-2 rounded-lg text-[11px] font-semibold">Batal</button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="mt-5 space-y-4">
+                      {daftar.length === 0 ? (
+                        <p className="text-[11px] text-slate-400 text-center py-4">Belum ada pengajuan lembur tim pada {periodeLabel}.</p>
+                      ) : daftar.map(pj => {
+                        const menunggu = (pj.anggota || []).filter(x => x.status === 'menunggu');
+                        return (
+                          <div key={pj.id} className="rounded-xl border border-slate-100 overflow-hidden">
+                            <div className="px-4 py-3 bg-slate-50 flex flex-col md:flex-row md:items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-slate-800">{formatTanggalPanjang(pj.tanggal)} &middot; {pj.timNama}</p>
+                                <p className="text-[10px] text-slate-500 mt-0.5">Ketua: {pj.ketuaNama} &middot; Target: <span className="font-semibold text-slate-600">{pj.targetUraian}</span>{pj.terlambat && <span className="ml-1.5 text-[8px] font-semibold text-red-600 bg-red-50 border border-red-200 px-1.5 py-0.5 rounded">Diajukan Terlambat</span>}</p>
+                                {pj.catatan && <p className="text-[10px] text-slate-500 mt-0.5">Catatan: {pj.catatan}</p>}
+                              </div>
+                              <div className="flex flex-wrap gap-2 shrink-0">
+                                {isPim && menunggu.length > 0 && (
+                                  <>
+                                    <button onClick={() => putuskanLemburTim(pj, menunggu.map(x => x.username), 'disetujui')} className="bg-green-600 hover:bg-green-700 text-white px-3 py-1.5 rounded-lg text-[10px] font-semibold flex items-center gap-1"><CheckCircle2 size={12}/> Setujui Semua ({menunggu.length})</button>
+                                    <button onClick={() => putuskanLemburTim(pj, menunggu.map(x => x.username), 'ditolak')} className="bg-white border border-red-200 text-red-600 hover:bg-red-50 px-3 py-1.5 rounded-lg text-[10px] font-semibold flex items-center gap-1"><X size={12}/> Tolak Semua</button>
+                                  </>
+                                )}
+                                {pj.ketua === user.username && menunggu.length === (pj.anggota || []).length && (
+                                  <button onClick={() => hapusPengajuanLemburTim(pj)} className="bg-white border border-slate-200 text-slate-500 hover:bg-slate-50 px-3 py-1.5 rounded-lg text-[10px] font-semibold flex items-center gap-1"><Trash2 size={12}/> Batalkan Pengajuan</button>
+                                )}
+                              </div>
+                            </div>
+                            <div className="divide-y divide-slate-50">
+                              {(pj.anggota || []).filter(x => isPim || isAdm || pj.ketua === user.username || x.username === user.username).map(x => {
+                                const pr = canApproveLembur ? getPresensiLembur(x.username, pj.tanggal) : null;
+                                const lain = lemburTimLain(x.username, pj.tanggal, pj.id);
+                                return (
+                                  <div key={x.username} className="px-4 py-3 flex flex-col md:flex-row md:items-start gap-3">
+                                    <div className="flex-1 min-w-0">
+                                      <p className="text-[11px] font-semibold text-indigo-600">{x.nama} <span className={`ml-1 text-[8px] font-semibold px-2 py-0.5 rounded ${stCls(x.status)}`}>{stLabel(x.status)}</span>{lain.length > 0 && <span className="ml-1 text-[8px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded">juga lembur di {lain.map(p => p.timNama).join(', ')} (dihitung 1x)</span>}</p>
+                                      <p className="text-xs text-slate-700 mt-1 whitespace-pre-wrap break-words">{x.uraian}</p>
+                                      {x.status === 'ditolak' && x.catatan && <p className="text-[10px] text-red-600 mt-1">Alasan: {x.catatan}</p>}
+                                      {pr && (pr.ada ? (
+                                        <p className="text-[10px] text-slate-600 mt-1.5 flex flex-wrap items-center gap-1.5"><span className="flex items-center gap-1 bg-slate-100 px-2 py-0.5 rounded font-semibold"><Clock size={11}/> {pr.jamDatang || '-'} &ndash; {pr.jamPulang || '-'}</span><span className={`font-semibold px-2 py-0.5 rounded ${pr.jamLembur > 0 ? 'bg-indigo-600 text-white' : 'bg-red-100 text-red-700'}`}>{pr.jamLembur} jam</span><span className={`px-2 py-0.5 rounded ${pr.tone === 'baik' ? 'bg-green-50 text-green-700' : pr.tone === 'buruk' ? 'bg-red-50 text-red-600' : 'bg-slate-100 text-slate-500'}`}>{pr.cek}</span></p>
+                                      ) : <p className="text-[10px] text-slate-400 mt-1.5 flex items-center gap-1"><Clock size={11}/> Jam presensi belum diunggah</p>)}
+                                    </div>
+                                    {isPim && (
+                                      <div className="flex gap-2 shrink-0">
+                                        {x.status === 'menunggu' ? (
+                                          <>
+                                            <button onClick={() => putuskanLemburTim(pj, [x.username], 'disetujui')} className="bg-green-600 hover:bg-green-700 text-white px-3 py-1.5 rounded-lg text-[10px] font-semibold flex items-center gap-1"><CheckCircle2 size={12}/> Setujui</button>
+                                            <button onClick={() => putuskanLemburTim(pj, [x.username], 'ditolak')} className="bg-white border border-red-200 text-red-600 hover:bg-red-50 px-3 py-1.5 rounded-lg text-[10px] font-semibold flex items-center gap-1"><X size={12}/> Tolak</button>
+                                          </>
+                                        ) : (
+                                          <button onClick={() => putuskanLemburTim(pj, [x.username], 'batal')} className="bg-white border border-slate-200 text-slate-500 hover:bg-slate-50 px-3 py-1.5 rounded-lg text-[9px] font-semibold flex items-center gap-1"><RotateCcw size={11}/> Batalkan Keputusan</button>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {/* BARU: PANEL BATAS WAKTU & AKSES ENTRI LEMBUR */}
               {(() => {
                 const aksesSaya = getAksesLembur(monthPrefix, user.username);
@@ -6064,10 +6313,14 @@ const exportRekapKJKTahunan = async () => {
                   type="checkbox" 
                   className="w-5 h-5 accent-indigo-600 cursor-pointer" 
                   checked={newAgenda.isLembur} 
+                  disabled={(newAgenda.date || '') >= '2027-01-01' && !newAgenda.isLembur}
                   onChange={(e) => setNewAgenda({...newAgenda, isLembur: e.target.checked})} 
                 />
                 <span className={`text-[10px] font-semibold ${newAgenda.isLembur ? 'text-white' : 'text-slate-500'}`}>Kategori Lembur / Hari Libur</span>
               </div>
+              {(newAgenda.date || '') >= '2027-01-01' && (
+                <p className="text-[10px] font-semibold text-slate-500 leading-snug px-2 -mt-2">Mulai Januari 2027, lembur diajukan oleh Ketua Tim (menu Lembur &gt; Pengajuan Lembur Tim) dan disetujui Pimpinan.</p>
+              )}
               {newAgenda.isLembur && newAgenda.date && !getAksesLembur(newAgenda.date.slice(0, 7), user.username).terbuka && (
                 <p className="text-[10px] font-semibold text-red-600 leading-snug px-2 -mt-2">{pesanLemburDitutup(newAgenda.date.slice(0, 7))}</p>
               )}
